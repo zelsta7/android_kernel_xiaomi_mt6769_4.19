@@ -9,6 +9,7 @@
 #include <linux/workqueue.h>
 #include <linux/atomic.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/version.h>
 #include <ged_kpi.h>
 #include <ged_base.h>
@@ -36,6 +37,17 @@
 #include <linux/sync_file.h>
 #include <linux/dma-fence.h>
 
+/* The legacy display callback API is available only to built-in users. */
+#if defined(MTK_GED_KPI) && defined(CONFIG_MACH_MT6768) && \
+	defined(CONFIG_MTK_HIGH_FRAME_RATE) && defined(CONFIG_MTK_FB) && \
+	defined(CONFIG_MTK_LCM) && !defined(MODULE)
+#define GED_KPI_DISPLAY_REFRESH
+#include "disp_arr.h"
+/* Keep GED independent of the display pipeline's ION-heavy private headers. */
+extern unsigned int primary_display_get_fps(void);
+extern unsigned int primary_display_get_fps_nolock(void);
+#endif
+
 #ifdef GED_ENABLE_FB_DVFS
 #include <ged_notify_sw_vsync.h>
 #endif /* GED_ENABLE_FB_DVFS */
@@ -55,8 +67,8 @@ EXPORT_SYMBOL(ged_kpi_PushAppSelfFcFp_fbt);
 
 #define GED_KPI_MSEC_DIVIDER 1000000
 #define GED_KPI_SEC_DIVIDER 1000000000
-#define GED_KPI_MAX_FPS 60
-/* set default margin to be distinct from FPSGO(0 or 3) */
+#define GED_KPI_DEFAULT_FPS 60
+#define GED_KPI_MAX_FPS 90
 #define GED_KPI_DEFAULT_FPS_MARGIN 4
 #define GED_KPI_CPU_MAX_OPP 0
 
@@ -109,6 +121,7 @@ struct GED_KPI_HEAD {
 
 	int target_fps;
 	int target_fps_margin;
+	bool target_fps_default;
 	int t_cpu_target;
 	int t_gpu_target;
 	int t_cpu_fpsgo;
@@ -238,18 +251,37 @@ static struct GED_KPI_MEOW_DVFS_FREQ_PRED *g_psMEOW;
 #define GED_KPI_UID(pid, wnd) (pid | ((unsigned long)wnd))
 #define SCREEN_IDLE_PERIOD 500000000
 
-/* static int display_fps = GED_KPI_MAX_FPS; */
+static unsigned int display_fps = GED_KPI_DEFAULT_FPS;
 static int is_game_control_frame_rate;
-static int target_fps_4_main_head = 60;
-static long long vsync_period = GED_KPI_SEC_DIVIDER / GED_KPI_MAX_FPS;
+static int target_fps_4_main_head = GED_KPI_DEFAULT_FPS;
+static long long vsync_period = GED_KPI_SEC_DIVIDER / GED_KPI_DEFAULT_FPS;
 static GED_LOG_BUF_HANDLE ghLogBuf_KPI;
 static struct workqueue_struct *g_psWorkQueue;
 static struct workqueue_struct *g_FenceWorkQueue;
+/* Serialize queue submission with shutdown, including display callbacks. */
+static DEFINE_SPINLOCK(ged_kpi_work_lock);
+static bool ged_kpi_ready;
+
+#ifdef GED_KPI_DISPLAY_REFRESH
+static DEFINE_MUTEX(ged_kpi_display_lock);
+static void ged_kpi_display_work_cb(struct work_struct *work);
+static DECLARE_WORK(ged_kpi_display_work, ged_kpi_display_work_cb);
+static unsigned int pending_display_fps = GED_KPI_DEFAULT_FPS;
+static unsigned int panel_fps = GED_KPI_DEFAULT_FPS;
+static bool refresh_aware = false;
+static bool refresh_aware_applied = false;
+static bool display_fps_notified;
+static bool display_update_in_progress;
+static bool display_callback_registered;
+module_param(display_callback_registered, bool, 0444);
+module_param(panel_fps, uint, 0444);
+#endif
+module_param(display_fps, uint, 0444);
 
 static GED_HASHTABLE_HANDLE gs_hashtable;
 
 #ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
-static spinlock_t gs_hashtableLock;
+static DEFINE_SPINLOCK(gs_hashtableLock);
 #endif /* GED_ENABLE_TIMER_BASED_DVFS_MARGIN */
 static struct GED_KPI g_asKPI[GED_KPI_TOTAL_ITEMS];
 static int g_i32Pos;
@@ -300,6 +332,9 @@ static unsigned long long g_GRemTimeAccu; /*g_gpu_remained_time_accum*/
 static unsigned long long g_CRemTimeAccu; /*g_cpu_remained_time_accum*/
 static unsigned long long g_gpu_freq_accum;
 static unsigned int g_frame_count;
+/* Ordered KPI worker: seed a fresh window from a post-transition frame. */
+static u64 kpi_rebase_after;
+static bool kpi_rebase_pending;
 
 static int gx_game_mode;
 static int gx_boost_on;
@@ -318,7 +353,7 @@ static unsigned int gx_gpu_freq_avg;
 
 #ifdef GED_KPI_CPU_BOOST
 static int boost_accum_cpu;
-/* for non-GED_KPI_MAX_FPS-FPS cases */
+/* For frame rates below the active display rate. */
 static long target_t_cpu_remained = 16000000;
 /* static long target_t_cpu_remained_min = 8300000; */
 /* default 0.5 vsync period */
@@ -631,7 +666,7 @@ static inline void ged_kpi_clean_kpi_info(void)
 void ged_kpi_main_head_reset(void)
 {
 #ifdef GED_KPI_CPU_BOOST
-	ged_kpi_frc_detection_main_head_reset(60);
+	ged_kpi_frc_detection_main_head_reset(display_fps);
 	ged_kpi_check_fallback_main_head_reset();
 #endif /* GED_KPI_CPU_BOOST */
 }
@@ -683,12 +718,19 @@ static inline void ged_kpi_calc_kpi_info(u64 ulID, struct GED_KPI *psKPI
 		GED_LOGE("[GED_KPI] main_head = NULL\n");
 #endif /* GED_KPI_DEBUG */
 
-	if (main_head != prev_main_head && main_head == psHead) {
+	/* Late completions from the previous rate must not enter the new window. */
+	if (main_head == psHead && kpi_rebase_after &&
+	    psKPI->ullTimeStamp1 < kpi_rebase_after)
+		return;
+	if (main_head == psHead &&
+	    (main_head != prev_main_head || kpi_rebase_pending)) {
 		ged_kpi_clean_kpi_info();
 		g_pre_TimeStamp1 = psKPI->ullTimeStamp1;
 		g_pre_TimeStamp2 = psKPI->ullTimeStamp2;
 		g_pre_TimeStampS = psKPI->ullTimeStampS;
-		ged_kpi_main_head_reset();
+		if (main_head != prev_main_head)
+			ged_kpi_main_head_reset();
+		kpi_rebase_pending = false;
 		prev_main_head = main_head;
 		return;
 	}
@@ -883,13 +925,13 @@ static inline void ged_kpi_cpu_boost_policy_0(struct GED_KPI_HEAD *psHead,
 			t_cpu_target = t_gpu_cur + 2000000; /* 2 ms buffer*/
 		}
 
-		if (psHead->target_fps == GED_KPI_MAX_FPS) {
+		if (psHead->target_fps == display_fps) {
 			t_cpu_rem_cur =
 			vsync_period * psHead->i32DebugQedBuffer_length;
 			t_cpu_rem_cur -=
 			(psKPI->ullTimeStamp1 - psHead->last_TimeStampS);
 		} else {
-		/* FRR mode or (default mode && FPS != GED_KPI_MAX_FPS) */
+		/* FRR, or default mode with a target below display_fps. */
 			t_cpu_rem_cur = psKPI->t_cpu_target;
 			t_cpu_rem_cur -=
 				(psKPI->ullTimeStamp1 -
@@ -1117,47 +1159,58 @@ static GED_BOOL ged_kpi_update_TargetTimeAndTargetFps(
 	int target_fps_margin,
 	int cpu_time,
 	GED_KPI_FRC_MODE_TYPE mode,
-	int client)
+	int client,
+	bool default_fps)
 {
 	GED_BOOL ret = GED_FALSE;
+#ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
+	unsigned long flags;
+#endif
+
+	if (!psHead || target_fps <= 0)
+		return GED_FALSE;
 
 	if (psHead) {
 		switch (mode) {
 		case GED_KPI_FRC_DEFAULT_MODE:
 			psHead->frc_mode = GED_KPI_FRC_DEFAULT_MODE;
-			vsync_period = GED_KPI_SEC_DIVIDER / GED_KPI_MAX_FPS;
 			break;
 		case GED_KPI_FRC_FRR_MODE:
 			psHead->frc_mode = GED_KPI_FRC_FRR_MODE;
-			vsync_period = GED_KPI_SEC_DIVIDER / GED_KPI_MAX_FPS;
 			break;
 		case GED_KPI_FRC_ARR_MODE:
 			psHead->frc_mode = GED_KPI_FRC_ARR_MODE;
-			vsync_period = GED_KPI_SEC_DIVIDER / target_fps;
 			break;
 		case GED_KPI_FRC_SW_VSYNC_MODE:
 			psHead->frc_mode = GED_KPI_FRC_SW_VSYNC_MODE;
-			vsync_period = GED_KPI_SEC_DIVIDER / target_fps;
 			break;
 		default:
 			psHead->frc_mode = GED_KPI_FRC_DEFAULT_MODE;
-			vsync_period = GED_KPI_SEC_DIVIDER / GED_KPI_MAX_FPS;
 #ifdef GED_KPI_DEBUG
 			GED_LOGE("[GED_KPI][Exception]: no invalid",
 				"FRC mode is specified, use default mode\n");
 #endif /* GED_KPI_DEBUG */
 		}
 
-		if (is_game_control_frame_rate && (psHead == main_head)
-			&& (psHead->frc_mode == GED_KPI_FRC_DEFAULT_MODE)
-			&& (gx_boost_on == 0))
+		if (default_fps && is_game_control_frame_rate &&
+		    psHead == main_head &&
+		    psHead->frc_mode == GED_KPI_FRC_DEFAULT_MODE &&
+		    gx_boost_on == 0 && target_fps_4_main_head > 0 &&
+		    target_fps_4_main_head < target_fps)
 			target_fps = target_fps_4_main_head;
+#ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
+		spin_lock_irqsave(&gs_hashtableLock, flags);
+#endif
 		psHead->target_fps = target_fps;
 		psHead->target_fps_margin = target_fps_margin;
+		psHead->target_fps_default = default_fps;
 		psHead->t_cpu_fpsgo = cpu_time;
 		psHead->t_cpu_target = GED_KPI_SEC_DIVIDER/target_fps;
 		psHead->t_gpu_target = psHead->t_cpu_target;
 		psHead->frc_client = client;
+#ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
+		spin_unlock_irqrestore(&gs_hashtableLock, flags);
+#endif
 		ret = GED_TRUE;
 	}
 #ifdef GED_KPI_DEBUG
@@ -1171,6 +1224,185 @@ static GED_BOOL ged_kpi_update_TargetTimeAndTargetFps(
 #endif /* GED_KPI_DEBUG */
 	return ret;
 }
+
+#ifdef GED_KPI_DISPLAY_REFRESH
+static bool ged_kpi_valid_display_fps(unsigned int fps)
+{
+	return fps == 60 || fps == 90;
+}
+
+static GED_BOOL ged_kpi_update_default_fps(unsigned long id,
+					   void *data, void *unused)
+{
+	struct GED_KPI_HEAD *head = data;
+
+	if (head && head->target_fps_default)
+		ged_kpi_update_TargetTimeAndTargetFps(head, display_fps,
+						    GED_KPI_DEFAULT_FPS_MARGIN, 0,
+						    GED_KPI_FRC_DEFAULT_MODE,
+						    -1, true);
+	return GED_TRUE;
+}
+
+static void ged_kpi_display_work_cb(struct work_struct *work)
+{
+	unsigned long flags;
+	unsigned int fps, target_fps;
+
+	spin_lock_irqsave(&ged_kpi_work_lock, flags);
+	fps = pending_display_fps;
+	target_fps = refresh_aware ? fps : GED_KPI_DEFAULT_FPS;
+	refresh_aware_applied = refresh_aware;
+	if (fps == panel_fps && target_fps == display_fps) {
+		spin_unlock_irqrestore(&ged_kpi_work_lock, flags);
+		return;
+	}
+	display_update_in_progress = true;
+	WRITE_ONCE(panel_fps, fps);
+	WRITE_ONCE(display_fps, target_fps);
+	/* Gate-off deliberately restores GED's legacy default-period budget. */
+	vsync_period = GED_KPI_SEC_DIVIDER / target_fps;
+	spin_unlock_irqrestore(&ged_kpi_work_lock, flags);
+	kpi_rebase_after = ged_get_time();
+	kpi_rebase_pending = true;
+#ifdef GED_KPI_CPU_BOOST
+	/* Discard inferred caps before refreshing only default-owned heads. */
+	ged_kpi_frc_detection_main_head_reset(target_fps);
+#endif
+	ged_hashtable_iterator(gs_hashtable, ged_kpi_update_default_fps, NULL);
+	spin_lock_irqsave(&ged_kpi_work_lock, flags);
+	display_update_in_progress = false;
+	spin_unlock_irqrestore(&ged_kpi_work_lock, flags);
+}
+
+static void ged_kpi_display_fps_changed(unsigned int fps)
+{
+	unsigned long flags;
+
+	if (!ged_kpi_valid_display_fps(fps))
+		return;
+	spin_lock_irqsave(&ged_kpi_work_lock, flags);
+	/* Observe the physical rate even when the runtime gate is disabled. */
+	pending_display_fps = fps;
+	display_fps_notified = true;
+	if (ged_kpi_ready) {
+		/* One static work item bounds memory even during repeated changes. */
+		queue_work(g_psWorkQueue, &ged_kpi_display_work);
+	}
+	spin_unlock_irqrestore(&ged_kpi_work_lock, flags);
+}
+
+static int ged_kpi_refresh_aware_set(const char *value,
+				     const struct kernel_param *kp)
+{
+	unsigned long flags;
+	bool enabled;
+	int ret;
+
+	ret = kstrtobool(value ? value : "1", &enabled);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&ged_kpi_work_lock, flags);
+	WRITE_ONCE(refresh_aware, enabled);
+	if (ged_kpi_ready)
+		queue_work(g_psWorkQueue, &ged_kpi_display_work);
+	spin_unlock_irqrestore(&ged_kpi_work_lock, flags);
+	return 0;
+}
+
+static const struct kernel_param_ops ged_kpi_refresh_aware_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = ged_kpi_refresh_aware_set,
+	.get = param_get_bool,
+};
+module_param_cb(refresh_aware, &ged_kpi_refresh_aware_ops, &refresh_aware, 0644);
+MODULE_PARM_DESC(refresh_aware, "Use panel refresh for default GED frame budgets");
+
+#ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
+struct ged_kpi_refresh_dump {
+	char *buffer;
+	int used;
+	bool truncated;
+};
+
+static GED_BOOL ged_kpi_refresh_dump_head(unsigned long id, void *data,
+					  void *param)
+{
+	struct GED_KPI_HEAD *head = data;
+	struct ged_kpi_refresh_dump *dump = param;
+
+	if (PAGE_SIZE - dump->used < 192) {
+		dump->truncated = true;
+		return GED_FALSE;
+	}
+	dump->used += scnprintf(dump->buffer + dump->used, PAGE_SIZE - dump->used,
+		"pid=%d bq=%llu fps=%d margin=%d cpu_ns=%d gpu_ns=%d explicit=%u\n",
+		head->pid, head->ullWnd, head->target_fps, head->target_fps_margin,
+		head->t_cpu_target, head->t_gpu_target, !head->target_fps_default);
+	return GED_TRUE;
+}
+
+static int ged_kpi_refresh_targets_get(char *buffer, const struct kernel_param *kp)
+{
+	struct ged_kpi_refresh_dump dump = { .buffer = buffer };
+	unsigned long flags;
+
+	/* Lock order matches submission -> target update; no work is waited on. */
+	spin_lock_irqsave(&ged_kpi_work_lock, flags);
+	dump.used = scnprintf(buffer, PAGE_SIZE,
+		"ready=%u registered=%u refresh_aware=%u applied_gate=%u panel_fps=%u pending_panel_fps=%u default_fps=%u ged_vsync_ns=%lld updating=%u\n",
+		ged_kpi_ready, READ_ONCE(display_callback_registered), refresh_aware,
+		refresh_aware_applied, panel_fps, pending_display_fps, display_fps,
+		vsync_period, display_update_in_progress);
+	if (ged_kpi_ready) {
+		spin_lock(&gs_hashtableLock);
+		ged_hashtable_iterator(gs_hashtable, ged_kpi_refresh_dump_head, &dump);
+		spin_unlock(&gs_hashtableLock);
+	}
+	spin_unlock_irqrestore(&ged_kpi_work_lock, flags);
+	if (dump.truncated)
+		dump.used += scnprintf(buffer + dump.used, PAGE_SIZE - dump.used,
+				       "truncated=1\n");
+	return dump.used;
+}
+
+static const struct kernel_param_ops ged_kpi_refresh_targets_ops = {
+	.get = ged_kpi_refresh_targets_get,
+};
+module_param_cb(refresh_targets, &ged_kpi_refresh_targets_ops, NULL, 0444);
+#endif /* GED_ENABLE_TIMER_BASED_DVFS_MARGIN */
+
+/* primary_display_init() initializes the callback mutex at device init. */
+static int __init ged_kpi_display_refresh_init(void)
+{
+	unsigned long flags;
+	unsigned int fps;
+	int ret = 0;
+
+	mutex_lock(&ged_kpi_display_lock);
+	/* A zero lcm_fps means the display has not initialized its locks yet. */
+	if (!READ_ONCE(ged_kpi_ready) || !primary_display_get_fps_nolock())
+		goto out;
+	ret = disp_register_fps_chg_callback(ged_kpi_display_fps_changed);
+	if (ret)
+		goto out;
+	WRITE_ONCE(display_callback_registered, true);
+
+	/* This getter returns the active rate in hundredths of a Hz. */
+	fps = primary_display_get_fps() / 100;
+	spin_lock_irqsave(&ged_kpi_work_lock, flags);
+	/* Never overwrite a change received after registration with a snapshot. */
+	if (!display_fps_notified && ged_kpi_valid_display_fps(fps)) {
+		pending_display_fps = fps;
+		queue_work(g_psWorkQueue, &ged_kpi_display_work);
+	}
+	spin_unlock_irqrestore(&ged_kpi_work_lock, flags);
+out:
+	mutex_unlock(&ged_kpi_display_lock);
+	return ret;
+}
+late_initcall_sync(ged_kpi_display_refresh_init);
+#endif /* GED_KPI_DISPLAY_REFRESH */
 /* ------------------------------------------------------------------- */
 struct GED_KPI_MISS_TAG {
 	u64 ulID;
@@ -1331,9 +1563,9 @@ static void ged_kpi_work_cb(struct work_struct *psWork)
 				psHead->isSF = psTimeStamp->isSF;
 				ged_kpi_update_TargetTimeAndTargetFps(
 					psHead,
-					GED_KPI_MAX_FPS,
+					display_fps,
 					GED_KPI_DEFAULT_FPS_MARGIN, 0,
-					GED_KPI_FRC_DEFAULT_MODE, -1);
+					GED_KPI_FRC_DEFAULT_MODE, -1, true);
 				ged_kpi_set_gift_status(0);
 				INIT_LIST_HEAD(&psHead->sList);
 #ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
@@ -1413,7 +1645,7 @@ static void ged_kpi_work_cb(struct work_struct *psWork)
 					ged_kpi_update_TargetTimeAndTargetFps(
 						psHead, d_target_fps,
 						GED_KPI_DEFAULT_FPS_MARGIN, 0,
-						mode, client);
+						mode, client, false);
 #ifdef GED_KPI_DEBUG
 				GED_LOGE(
 					"[GED_KPI] psHead: %p, fps: %d, mode: %d, client: %d\n",
@@ -1973,7 +2205,7 @@ static void ged_kpi_work_cb(struct work_struct *psWork)
 				target_FPS&0x000000ff,
 				(target_FPS&0x00000700) >> 8,
 				(target_FPS&0xfffff100) >> 11,
-				GED_KPI_FRC_DEFAULT_MODE, -1);
+				GED_KPI_FRC_DEFAULT_MODE, -1, false);
 
 		}
 #ifdef GED_KPI_DEBUG
@@ -2000,11 +2232,12 @@ static GED_ERROR ged_kpi_push_timestamp(
 	void *fence_addr)
 {
 	static int event_QedBuffer_cnt, event_3d_fence_cnt, event_hw_vsync;
+	unsigned long work_flags;
 #ifdef GED_ENABLE_FB_DVFS
 	unsigned long ui32IRQFlags;
 #endif /* GED_ENABLE_FB_DVFS */
 
-	if (g_psWorkQueue && is_GED_KPI_enabled) {
+	if (READ_ONCE(ged_kpi_ready) && is_GED_KPI_enabled) {
 		struct GED_TIMESTAMP *psTimeStamp =
 			(struct GED_TIMESTAMP *)ged_alloc_atomic(
 			sizeof(struct GED_TIMESTAMP));
@@ -2054,7 +2287,14 @@ static GED_ERROR ged_kpi_push_timestamp(
 		psTimeStamp->isSF = isSF;
 		psTimeStamp->fence_addr = fence_addr;
 		INIT_WORK(&psTimeStamp->sWork, ged_kpi_work_cb);
+		spin_lock_irqsave(&ged_kpi_work_lock, work_flags);
+		if (!ged_kpi_ready) {
+			spin_unlock_irqrestore(&ged_kpi_work_lock, work_flags);
+			ged_free(psTimeStamp, sizeof(struct GED_TIMESTAMP));
+			return GED_OK;
+		}
 		queue_work(g_psWorkQueue, &psTimeStamp->sWork);
+		spin_unlock_irqrestore(&ged_kpi_work_lock, work_flags);
 		switch (eTimeStampType) {
 		case GED_TIMESTAMP_TYPE_D:
 			break;
@@ -2411,9 +2651,11 @@ unsigned int ged_kpi_get_cur_avg_gpu_freq(void)
 GED_ERROR ged_kpi_system_init(void)
 {
 #ifdef MTK_GED_KPI
+	unsigned long flags;
+
 #ifndef GED_BUFFER_LOG_DISABLE
-	ghLogBuf_KPI = ged_log_buf_alloc(GED_KPI_MAX_FPS * 10,
-		300 * GED_KPI_MAX_FPS * 10,
+	ghLogBuf_KPI = ged_log_buf_alloc(GED_KPI_DEFAULT_FPS * 10,
+		300 * GED_KPI_DEFAULT_FPS * 10,
 		GED_LOG_BUF_TYPE_RINGBUFFER, NULL, "KPI");
 #else
 	ghLogBuf_KPI = 0;
@@ -2425,7 +2667,7 @@ GED_ERROR ged_kpi_system_init(void)
 		GED_PR_DEBUG("[GED_KPI][Exception]:");
 		GED_PR_DEBUG(
 		"ged_alloc_atomic(sizeof(struct GED_KPI_MEOW_DVFS_FREQ_PRED)) failed\n");
-		return GED_ERROR_FAIL;
+		goto fail;
 	}
 
 	g_psWorkQueue =
@@ -2441,12 +2683,20 @@ GED_ERROR ged_kpi_system_init(void)
 		for (i = 0; i < GED_KPI_TOTAL_ITEMS; i++)
 			g_asKPI[i].ullWnd = 0x0 - 1;
 		gs_hashtable = ged_hashtable_create(10);
-		pr_info("[Hans] ged_kpi init done");
-#ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
-		spin_lock_init(&gs_hashtableLock);
-#endif /* GED_ENABLE_TIMER_BASED_DVFS_MARGIN */
-		return gs_hashtable ? GED_OK : GED_ERROR_FAIL;
+		if (gs_hashtable) {
+			spin_lock_irqsave(&ged_kpi_work_lock, flags);
+			ged_kpi_ready = true;
+#ifdef GED_KPI_DISPLAY_REFRESH
+			/* Apply a gate value supplied before queue initialization. */
+			queue_work(g_psWorkQueue, &ged_kpi_display_work);
+#endif
+			spin_unlock_irqrestore(&ged_kpi_work_lock, flags);
+			pr_info("[Hans] ged_kpi init done");
+			return GED_OK;
+		}
 	}
+fail:
+	ged_kpi_system_exit();
 	return GED_ERROR_FAIL;
 #else
 	return GED_OK;
@@ -2456,24 +2706,58 @@ GED_ERROR ged_kpi_system_init(void)
 void ged_kpi_system_exit(void)
 {
 #ifdef MTK_GED_KPI
+	GED_HASHTABLE_HANDLE hashtable;
+	unsigned long flags;
 #ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
 	unsigned long ulIRQFlags;
+#endif
 
+#ifdef GED_KPI_DISPLAY_REFRESH
+	mutex_lock(&ged_kpi_display_lock);
+#endif
+	spin_lock_irqsave(&ged_kpi_work_lock, flags);
+	ged_kpi_ready = false;
+	spin_unlock_irqrestore(&ged_kpi_work_lock, flags);
+#ifdef GED_KPI_DISPLAY_REFRESH
+	if (display_callback_registered) {
+		/* The display's callback mutex also waits for callbacks in flight. */
+		disp_unregister_fps_chg_callback(ged_kpi_display_fps_changed);
+		WRITE_ONCE(display_callback_registered, false);
+	}
+	if (g_psWorkQueue)
+		cancel_work_sync(&ged_kpi_display_work);
+	mutex_unlock(&ged_kpi_display_lock);
+#endif
+	/* Drain work before freeing renderer state used by that work. */
+	if (g_psWorkQueue) {
+		destroy_workqueue(g_psWorkQueue);
+		g_psWorkQueue = NULL;
+	}
+	if (g_FenceWorkQueue) {
+		destroy_workqueue(g_FenceWorkQueue);
+		g_FenceWorkQueue = NULL;
+	}
+#ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
 	spin_lock_irqsave(&gs_hashtableLock, ulIRQFlags);
 #endif /* GED_ENABLE_TIMER_BASED_DVFS_MARGIN */
-	ged_hashtable_iterator_delete(gs_hashtable,
+	hashtable = gs_hashtable;
+	ged_hashtable_iterator_delete(hashtable,
 		ged_kpi_iterator_delete_func, NULL);
+	gs_hashtable = NULL;
+	main_head = NULL;
+	prev_main_head = NULL;
 #ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
 	spin_unlock_irqrestore(&gs_hashtableLock, ulIRQFlags);
 #endif /* GED_ENABLE_TIMER_BASED_DVFS_MARGIN */
-	destroy_workqueue(g_psWorkQueue);
-	destroy_workqueue(g_FenceWorkQueue);
+	/* The table's backing allocation can require vfree(). */
+	ged_hashtable_destroy(hashtable);
 	ged_thread_destroy(ghThread);
 #ifndef GED_BUFFER_LOG_DISABLE
 	ged_log_buf_free(ghLogBuf_KPI);
 	ghLogBuf_KPI = 0;
 #endif /* GED_BUFFER_LOG_DISABLE */
 	ged_free(g_psMEOW, sizeof(struct GED_KPI_MEOW_DVFS_FREQ_PRED));
+	g_psMEOW = NULL;
 #endif /* MTK_GED_KPI */
 }
 /* ------------------------------------------------------------------- */
@@ -2593,10 +2877,8 @@ static GED_BOOL ged_kpi_find_riskyBQ_func(unsigned long ulID,
 		int risk;
 		int maxRisk;
 
-		/* FPSGO skip this BQ, we should skip */
-		if ((psHead->target_fps == GED_KPI_MAX_FPS)
-			&& (psHead->target_fps_margin
-			== GED_KPI_DEFAULT_FPS_MARGIN))
+		/* Only renderers with an external target participate in this policy. */
+		if (psHead->target_fps_default)
 			return GED_TRUE;
 
 		t_gpu_latest = ((int)psHead->t_gpu_latest) / 1000; // ns -> ms
