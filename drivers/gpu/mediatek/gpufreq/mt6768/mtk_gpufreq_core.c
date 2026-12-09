@@ -25,6 +25,7 @@
 #include <linux/uaccess.h>
 #include <linux/random.h>
 #include <linux/seq_file.h>
+#include <trace/events/power_gpu_frequency.h>
 
 #include "mtk_gpufreq.h"
 #include "mtk_gpufreq_core.h"
@@ -518,12 +519,14 @@ unsigned int mt_gpufreq_voltage_enable_set(unsigned int enable)
 		__mt_gpufreq_bucks_enable();
 		g_volt_enable_state = true;
 		__mt_gpufreq_kick_pbm(1);
+		trace_gpu_frequency(g_cur_opp_freq, 0);
 		gpufreq_pr_debug("@%s: VGPU/VSRAM_GPU is on\n", __func__);
 	} else if (enable == 0)  {
 		/* Turn off GPU Bucks */
 		__mt_gpufreq_bucks_disable();
 		g_volt_enable_state = false;
 		__mt_gpufreq_kick_pbm(0);
+		trace_gpu_frequency(0, 0);
 		gpufreq_pr_debug("@%s: VGPU/VSRAM_GPU is off\n", __func__);
 	}
 
@@ -1800,6 +1803,8 @@ static void __mt_gpufreq_set(unsigned int idx_old, unsigned int idx_new,
 	g_cur_opp_freq = freq_new;
 	g_cur_opp_volt = volt_new;
 	g_cur_opp_vsram_volt = vsram_volt_new;
+	if (g_volt_enable_state)
+		trace_gpu_frequency(freq_new, 0);
 
 	gpufreq_pr_debug("@%s: done idx: %d ---> %d, freq: %d ---> %d(%d), volt: %d ---> %d(%d), vsram_volt: %d ---> %d(%d)\n",
 		__func__, idx_old, idx_new,

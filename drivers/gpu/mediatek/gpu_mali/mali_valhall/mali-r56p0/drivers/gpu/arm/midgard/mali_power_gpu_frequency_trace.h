@@ -19,42 +19,5 @@
  *
  */
 
-#ifndef _TRACE_POWER_GPU_FREQUENCY_MALI
-#define _TRACE_POWER_GPU_FREQUENCY_MALI
-#endif
-
-#undef TRACE_SYSTEM
-#define TRACE_SYSTEM power
-#undef TRACE_INCLUDE_FILE
-#define TRACE_INCLUDE_FILE mali_power_gpu_frequency_trace
-#undef TRACE_INCLUDE_PATH
-#define TRACE_INCLUDE_PATH .
-
-#if !defined(_TRACE_POWER_GPU_FREQUENCY_H) || defined(TRACE_HEADER_MULTI_READ)
-#define _TRACE_POWER_GPU_FREQUENCY_H
-
-#include <linux/tracepoint.h>
-
-DECLARE_EVENT_CLASS(gpu,
-
-		    TP_PROTO(unsigned int state, unsigned int gpu_id),
-
-		    TP_ARGS(state, gpu_id),
-
-		    TP_STRUCT__entry(__field(u32, state) __field(u32, gpu_id)),
-
-		    TP_fast_assign(__entry->state = state; __entry->gpu_id = gpu_id;),
-
-		    TP_printk("state=%lu gpu_id=%lu", (unsigned long)__entry->state,
-			      (unsigned long)__entry->gpu_id));
-
-DEFINE_EVENT(gpu, gpu_frequency,
-
-	     TP_PROTO(unsigned int frequency, unsigned int gpu_id),
-
-	     TP_ARGS(frequency, gpu_id));
-
-#endif /* _TRACE_POWER_GPU_FREQUENCY_H */
-
-/* This part must be outside protection */
-#include <trace/define_trace.h>
+/* Share the existing tracepoint with the platform DVFS transition path. */
+#include <trace/events/power_gpu_frequency.h>
