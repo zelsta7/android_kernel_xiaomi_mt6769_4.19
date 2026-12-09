@@ -679,9 +679,18 @@ void fgauge_get_profile_id(void)
 }
 #endif
 
+static void fg_set_charge_rdc(struct FUELGAUGE_PROFILE_STRUCT *profile,
+		int resistance)
+{
+	int i;
+
+	for (i = 0; i < MAX_CHARGE_RDC; i++)
+		profile->charge_r.rdc[i] = resistance;
+}
+
 void fg_custom_init_from_header(void)
 {
-	int i, j;
+	int i, j, k;
 
 	fgauge_get_profile_id();
 
@@ -1040,9 +1049,13 @@ void fg_custom_init_from_header(void)
 		fg_table_cust_data.fg_profile[i].shutdown_hl_zcv =
 			g_SHUTDOWN_HL_ZCV[i][gm.battery_id];
 
-		for (j = 0; j < 100; j++)
+		for (j = 0; j < 100; j++) {
 			if (p[j].resistance2 == 0)
 				p[j].resistance2 = p[j].resistance;
+			for (k = 0; k < MAX_CHARGE_RDC; k++)
+				if (p[j].charge_r.rdc[k] == 0)
+					p[j].charge_r.rdc[k] = p[j].resistance2;
+		}
 
 	}
 
@@ -1100,36 +1113,39 @@ static int fg_read_dts_val_by_idx(const struct device_node *np,
 
 static void fg_custom_parse_table(const struct device_node *np,
 		const char *node_srting,
-		struct FUELGAUGE_PROFILE_STRUCT *profile_struct, int column)
+		struct FUELGAUGE_PROFILE_STRUCT *profile_struct, int column,
+		int saddles)
 {
-	int mah, voltage, resistance, idx, saddles, resistance2;
+	int mah, voltage, resistance, idx, resistance2, i;
 	struct FUELGAUGE_PROFILE_STRUCT *profile_p;
 
 	profile_p = profile_struct;
 
-	saddles = fg_table_cust_data.fg_profile[0].size;
-	idx = 0;
+	if (saddles <= 0 ||
+	    saddles > ARRAY_SIZE(fg_table_cust_data.fg_profile[0].fg_profile) ||
+	    (column != 3 && column != 4)) {
+		bm_err("%s: invalid table size %d or column count %d\n",
+			__func__, saddles, column);
+		return;
+	}
 
 	bm_err("%s: %s, %d, column:%d\n",
 		__func__,
 		node_srting, saddles, column);
 
-	while (!of_property_read_u32_index(np, node_srting, idx, &mah)) {
-		idx++;
-		if (!of_property_read_u32_index(
-			np, node_srting, idx, &voltage)) {
-		}
-		idx++;
-		if (!of_property_read_u32_index(
-				np, node_srting, idx, &resistance)) {
-		}
-		idx++;
-		if (column == 4) {
-			if (!of_property_read_u32_index(
-				np, node_srting, idx, &resistance2))
-				idx++;
-		} else
-			resistance2 = resistance;
+	for (i = 0; i < saddles; i++) {
+		idx = i * column;
+		if (of_property_read_u32_index(np, node_srting, idx, &mah) ||
+		    of_property_read_u32_index(np, node_srting, idx + 1,
+					   &voltage) ||
+		    of_property_read_u32_index(np, node_srting, idx + 2,
+					   &resistance))
+			break;
+
+		resistance2 = resistance;
+		if (column == 4)
+			of_property_read_u32_index(np, node_srting, idx + 3,
+						   &resistance2);
 
 		bm_debug("%s: mah: %d, voltage: %d, resistance: %d, resistance2: %d\n",
 			__func__, mah, voltage, resistance, resistance2);
@@ -1138,27 +1154,23 @@ static void fg_custom_parse_table(const struct device_node *np,
 		profile_p->voltage = voltage;
 		profile_p->resistance = resistance;
 		profile_p->resistance2 = resistance2;
+		fg_set_charge_rdc(profile_p, resistance2);
 
 		profile_p++;
-
-		if (idx >= (saddles * column))
-			break;
 	}
 
-	if (idx == 0) {
+	if (i == 0) {
 		bm_err("[%s] cannot find %s in dts\n", __func__, node_srting);
 		return;
 	}
 
-	profile_p--;
-
-	while (idx < (100 * column)) {
-		profile_p++;
-		profile_p->mah = mah;
-		profile_p->voltage = voltage;
-		profile_p->resistance = resistance;
-		profile_p->resistance2 = resistance2;
-		idx = idx + column;
+	for (; i < ARRAY_SIZE(fg_table_cust_data.fg_profile[0].fg_profile);
+	     i++, profile_p++) {
+		profile_p->mah = (profile_p - 1)->mah;
+		profile_p->voltage = (profile_p - 1)->voltage;
+		profile_p->resistance = (profile_p - 1)->resistance;
+		profile_p->resistance2 = (profile_p - 1)->resistance2;
+		fg_set_charge_rdc(profile_p, profile_p->resistance2);
 	}
 }
 
@@ -1758,7 +1770,8 @@ void fg_custom_init_from_dts(struct platform_device *dev)
 
 		sprintf(node_name, "battery%d_profile_t%d", bat_id, i);
 		fg_custom_parse_table(np, node_name,
-			fg_table_cust_data.fg_profile[i].fg_profile, column);
+			fg_table_cust_data.fg_profile[i].fg_profile, column,
+			fg_table_cust_data.fg_profile[i].size);
 	}
 		}
 
@@ -4935,6 +4948,5 @@ void gm3_log_dump(bool force)
 	gm.log.phone_state = 0;
 
 }
-
 
 
