@@ -327,4 +327,6 @@ source "fs/nls/Kconfig"
 source "fs/dlm/Kconfig"
 source "fs/unicode/Kconfig"
 
+# KernelSU supplies the KSU_SUSFS Kconfig when it is integrated.
+source "fs/nomount/Kconfig"
 endmenu
