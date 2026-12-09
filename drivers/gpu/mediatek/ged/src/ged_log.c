@@ -805,7 +805,8 @@ int ged_log_buf_get_early(const char *pszName,
 			GED_LOG_BUF_NAME_LENGTH, "%s", pszName);
 		if (cx < 0 || cx >= GED_LOG_BUF_NAME_LENGTH) {
 			ged_free(psGEDLogListen, sizeof(struct GED_LOG_LISTEN));
-			return GED_ERROR_INVALID_PARAMS;
+			err = GED_ERROR_INVALID_PARAMS;
+			goto exit_unlock;
 		}
 
 		INIT_LIST_HEAD(&psGEDLogListen->sList);
@@ -1257,7 +1258,8 @@ void ged_log_perf_trace_counter(char *name, long long count, int pid,
  */
 #if (defined(CONFIG_EVENT_TRACING) && defined(CONFIG_MTK_GPU_SUPPORT))
 		preempt_disable();
-		event_trace_printk(tracing_mark_write_addr,
+		/* Android's ftrace consumer decodes print, not binary bprint. */
+		__trace_printk(tracing_mark_write_addr,
 			"C|%d|%s|%lld|%llu|%lu\n", pid,
 			name, count, (unsigned long long)BQID, frameID);
 		preempt_enable();
