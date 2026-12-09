@@ -2464,6 +2464,8 @@ static int fusb303_probe(struct i2c_client *client,
 	ret = fusb303_read_device_id(chip);
 	if (ret != FUSB303_REV) {
 		dev_err(cdev, "fusb303 not support\n");
+		if (ret >= 0)
+			ret = -ENODEV;
 		goto err1;
 	}
 	data = devm_kzalloc(cdev,
@@ -2518,6 +2520,10 @@ static int fusb303_probe(struct i2c_client *client,
 	pr_err("fusb303 role = %d\n", desc->role_def);
 	chip->tcpc = tcpc_device_register(cdev,
 			desc, &fusb303_tcpc_ops, chip);
+	if (IS_ERR_OR_NULL(chip->tcpc)) {
+		ret = IS_ERR(chip->tcpc) ? PTR_ERR(chip->tcpc) : -ENODEV;
+		goto err_tcpc_register;
+	}
 	chip->tcpc->typec_attach_old = TYPEC_UNATTACHED;
 	chip->tcpc->typec_attach_new = TYPEC_UNATTACHED;
 	ret = fusb303_init_gpio(chip);
@@ -2562,12 +2568,13 @@ err5:
 		devm_kfree(cdev, chip->desc);
 #endif /* HAVE_DR */
 err4:
+	fusb303_free_gpio(chip);
+err_tcpc_register:
 	fusb303_destory_device(cdev);
 
 err3:
 	destroy_workqueue(chip->cc_wq);
 	mutex_destroy(&chip->mlock);
-	fusb303_free_gpio(chip);
 err2:
 	devm_kfree(cdev, chip->pdata);
 err1:
