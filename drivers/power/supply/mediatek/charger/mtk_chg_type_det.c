@@ -426,10 +426,16 @@ enum mtk_quick_charge_type {
 static struct charger_manager *mt_usb_get_charger_manager(
 	struct mt_charger *mtk_chg)
 {
+	struct charger_manager *info;
+
 	if (!mtk_chg || !mtk_chg->cti || !mtk_chg->cti->chg_consumer)
 		return NULL;
 
-	return (struct charger_manager *)mtk_chg->cti->chg_consumer->cm;
+	info = READ_ONCE(mtk_chg->cti->chg_consumer->cm);
+	if (!info || !READ_ONCE(info->init_done))
+		return NULL;
+
+	return info;
 }
 
 static int mt_usb_get_input_current_ua(struct mt_charger *mtk_chg)
@@ -462,12 +468,19 @@ static int mt_usb_get_quick_charge_type(struct mt_charger *mtk_chg)
 	if (hvdcp_type_tmp == HVDCP || hvdcp_type_tmp == HVDCP_3)
 		return MTK_QUICK_CHARGE_FAST;
 
-	if (info && info->pd_type != MTK_PD_CONNECT_NONE &&
-	    info->pd_type != MTK_PD_CONNECT_TYPEC_ONLY_SNK)
-		return MTK_QUICK_CHARGE_FAST;
+	if (info) {
+		switch (READ_ONCE(info->pd_type)) {
+		case MTK_PD_CONNECT_PE_READY_SNK:
+		case MTK_PD_CONNECT_PE_READY_SNK_PD30:
+		case MTK_PD_CONNECT_PE_READY_SNK_APDO:
+			return MTK_QUICK_CHARGE_FAST;
+		default:
+			break;
+		}
+	}
 
 	/* Another high-voltage protocol already negotiated above 5V */
-	if (battery_get_vbus() > 5500)
+	if (info && battery_get_vbus() > 5500)
 		return MTK_QUICK_CHARGE_FAST;
 
 	/* Plain dedicated charger stays at 5V */
@@ -476,11 +489,17 @@ static int mt_usb_get_quick_charge_type(struct mt_charger *mtk_chg)
 
 static int mt_usb_get_power_max_w(struct mt_charger *mtk_chg)
 {
-	int vbus_mv = battery_get_vbus();
-	int icl_ua = mt_usb_get_input_current_ua(mtk_chg);
+	int vbus_mv, icl_ua;
 	long long nw;
 
-	if (mtk_chg->chg_type == CHARGER_UNKNOWN || vbus_mv <= 0 || icl_ua <= 0)
+	/* Supplies emit uevents before the charger manager has finished probing. */
+	if (mtk_chg->chg_type == CHARGER_UNKNOWN ||
+	    !mt_usb_get_charger_manager(mtk_chg))
+		return 0;
+
+	vbus_mv = battery_get_vbus();
+	icl_ua = mt_usb_get_input_current_ua(mtk_chg);
+	if (vbus_mv <= 0 || icl_ua <= 0)
 		return 0;
 
 	/* mV * uA = nW */
@@ -495,14 +514,15 @@ static int mt_usb_get_apdo_max_w(struct mt_charger *mtk_chg)
 	int i, max_uw = 0;
 
 	if (!info || !info->pd_adapter ||
-	    info->pd_type != MTK_PD_CONNECT_PE_READY_SNK_APDO)
+	    READ_ONCE(info->pd_type) != MTK_PD_CONNECT_PE_READY_SNK_APDO)
 		return 0;
 
 	memset(&cap, 0, sizeof(cap));
-	if (adapter_dev_get_cap(info->pd_adapter, MTK_PD_APDO, &cap) < 0)
+	if (adapter_dev_get_cap(info->pd_adapter, MTK_PD_APDO, &cap) !=
+	    MTK_ADAPTER_OK)
 		return 0;
 
-	for (i = 0; i < cap.nr; i++) {
+	for (i = 0; i < min_t(int, cap.nr, ADAPTER_CAP_MAX_NR); i++) {
 		if (cap.maxwatt[i] > max_uw)
 			max_uw = cap.maxwatt[i];
 	}
@@ -539,7 +559,8 @@ static int mt_usb_get_property(struct power_supply *psy,
 		val->intval = icl_ua > 0 ? icl_ua : 500000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		vbus_mv = battery_get_vbus();
+		vbus_mv = mt_usb_get_charger_manager(mtk_chg) ?
+			battery_get_vbus() : 0;
 		val->intval = (vbus_mv > 0 ? vbus_mv : 5000) * 1000;
 		break;
 	case POWER_SUPPLY_PROP_QUICK_CHARGE_TYPE:
