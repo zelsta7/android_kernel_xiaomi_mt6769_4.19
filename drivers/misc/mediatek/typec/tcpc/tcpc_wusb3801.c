@@ -246,6 +246,27 @@ static int test_cc_patch(struct wusb3801_chip *chip)
 }
 #endif /* __TEST_CC_PATCH__ */
 
+static void wusb3801_update_cc_state(struct tcpc_device *tcpc, int status)
+{
+	int orientation = BITS_GET(status, WUSB3801_CC_STS_MASK);
+
+	if (orientation == 1 || orientation == 2)
+		tcpc->typec_polarity = orientation - 1;
+
+	switch (status & WUSB3801_BCLVL_MASK) {
+	case WUSB3801_SNK_1500MA:
+		tcpc->typec_remote_rp_level = TYPEC_CC_VOLT_SNK_1_5;
+		break;
+	case WUSB3801_SNK_3000MA:
+		tcpc->typec_remote_rp_level = TYPEC_CC_VOLT_SNK_3_0;
+		break;
+	case WUSB3801_SNK_DEFAULT:
+	default:
+		tcpc->typec_remote_rp_level = TYPEC_CC_VOLT_SNK_DFT;
+		break;
+	}
+}
+
 static int first_check_flag;
 static void wusb3801_irq_work_handler(struct kthread_work *work)
 {
@@ -265,14 +286,14 @@ static void wusb3801_irq_work_handler(struct kthread_work *work)
 	rc = wusb3801_i2c_read8(chip->tcpc, WUSB3801_REG_INTERRUPT);
 	if (rc < 0) {
 		pr_err("%s: failed to read interrupt\n", __func__);
-		return;
+		goto out_unlock;
 	}
 	int_sts = rc & WUSB3801_INT_STS_MASK;
 
 	rc = wusb3801_i2c_read8(chip->tcpc, WUSB3801_REG_STATUS);
 	if (rc < 0) {
 		pr_err("%s: failed to read reg status\n", __func__);
-		return;
+		goto out_unlock;
 	}
 	pr_info("%s WUSB3801_REG_STATUS : 0x%02x\n", __func__, rc);
 
@@ -324,6 +345,7 @@ static void wusb3801_irq_work_handler(struct kthread_work *work)
 	}
 	typec_cc_orientation = BITS_GET(rc, WUSB3801_CC_STS_MASK);
 #endif	/* __TEST_CC_PATCH__ */
+	wusb3801_update_cc_state(tcpc, rc);
 	switch (type) {
 	case WUSB3801_TYPE_SNK:
 		/*if ( tcpc->typec_role != TYPEC_ROLE_SRC) {
@@ -354,6 +376,7 @@ static void wusb3801_irq_work_handler(struct kthread_work *work)
 	}
 
      }
+out_unlock:
 	tcpci_unlock_typec(tcpc);
 }
 
@@ -781,6 +804,7 @@ static void wusb3801_first_check_typec_work(struct work_struct *work)
 	}
 	typec_cc_orientation = BITS_GET(rc, WUSB3801_CC_STS_MASK);
 #endif	/* __TEST_CC_PATCH__ */
+	wusb3801_update_cc_state(chip->tcpc, rc);
 	switch (type) {
 	case WUSB3801_TYPE_SNK:
 		chip->tcpc->typec_attach_new = TYPEC_ATTACHED_SRC;
