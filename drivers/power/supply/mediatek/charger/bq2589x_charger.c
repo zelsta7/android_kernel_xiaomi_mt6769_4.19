@@ -88,6 +88,7 @@ struct bq2589x {
 	bool chg_det_enable;
 
 	enum charger_type chg_type;
+	enum hvdcp_status hvdcp_type;
 
 	int status;
 	int irq;
@@ -868,6 +869,7 @@ static int bq2589x_get_charger_type(struct bq2589x *bq, enum charger_type *type)
 	u8 reg_val = 0;
 	int vbus_stat = 0;
 	enum charger_type chg_type = CHARGER_UNKNOWN;
+	enum hvdcp_status hvdcp_type = HVDCP_NULL;
 	/*K19A HQ-129052 K19A charger of thermal by wangqi at 2021/4/22 start*/
 	static struct power_supply * usb_psy = NULL;
 	static struct mt_charger *mt_chg = NULL;
@@ -883,8 +885,6 @@ static int bq2589x_get_charger_type(struct bq2589x *bq, enum charger_type *type)
 		POWER_SUPPLY_TYPE_USB_FLOAT,
 		POWER_SUPPLY_TYPE_USB_HVDCP,
 	};
-
-	hvdcp_type_tmp = HVDCP_NULL;
 
 	ret = bq2589x_read_byte(bq, BQ2589X_REG_0B, &reg_val);
 	if (ret)
@@ -907,7 +907,7 @@ static int bq2589x_get_charger_type(struct bq2589x *bq, enum charger_type *type)
 		break;
 	case BQ2589X_VBUS_TYPE_HVDCP:
 		chg_type = STANDARD_CHARGER;
-		hvdcp_type_tmp = HVDCP;
+		hvdcp_type = HVDCP;
 		break;
 	case BQ2589X_VBUS_TYPE_UNKNOWN:
 		chg_type = NONSTANDARD_CHARGER;
@@ -923,6 +923,11 @@ static int bq2589x_get_charger_type(struct bq2589x *bq, enum charger_type *type)
 		break;
 	}
 
+	if (bq->chg_type != chg_type || bq->hvdcp_type != hvdcp_type)
+		pr_info("charger state: part=%d status=0x%02x vbus_type=%d chg_type=%d hvdcp=%d\n",
+			bq->part_no, reg_val, vbus_stat, chg_type, hvdcp_type);
+	bq->hvdcp_type = hvdcp_type;
+	WRITE_ONCE(hvdcp_type_tmp, hvdcp_type);
 	*type = chg_type;
 	g_charger_type = chg_type;
 	/*K19A HQ-129052 K19A charger of thermal by wangqi at 2021/4/22 start*/
@@ -933,7 +938,7 @@ static int bq2589x_get_charger_type(struct bq2589x *bq, enum charger_type *type)
 		mt_chg = power_supply_get_drvdata(usb_psy);
 
 	if(mt_chg != NULL) {
-		if (hvdcp_type_tmp == HVDCP)
+		if (hvdcp_type == HVDCP)
 			mt_chg->usb_desc.type = POWER_SUPPLY_TYPE_USB_HVDCP;
 		else
 			mt_chg->usb_desc.type = smblib_apsd_results[chg_type];
@@ -1073,12 +1078,16 @@ static void bq2589x_read_byte_work(struct work_struct *work)
 	struct bq2589x *bq = container_of(work,
 			struct bq2589x, read_byte_work.work);
 	enum charger_type prev_chg_type;
+	enum hvdcp_status prev_hvdcp_type;
 /* Huaqin add for HQHW-963 by wanglicheng at 2021/7/1 start */
 	static bool std_mode_dec = true;
 /* Huaqin add for HQHW-963 by wanglicheng at 2021/7/1 end */
 
 	prev_chg_type = bq->chg_type;
+	prev_hvdcp_type = bq->hvdcp_type;
 	ret = bq2589x_get_charger_type(bq, &bq->chg_type);
+	if (ret)
+		return;
 /* Huaqin add for HQ-132657 by miaozhichao at 2021/5/27 start */
 /* Huaqin add for HQ-134476 by miaozhichao at 2021/5/29 start */
 	ret = bq2589x_read_byte(bq, BQ2589X_REG_0B, &reg_val);
@@ -1154,7 +1163,9 @@ static void bq2589x_read_byte_work(struct work_struct *work)
 	}
 /* Huaqin add for HQ-134476 by miaozhichao at 2021/5/29 end */
 /* Huaqin add for HQ-132657 by miaozhichao at 2021/5/27 end */
-	if (prev_chg_type != bq->chg_type && bq->chg_det_enable)
+	/* DCP and HVDCP share STANDARD_CHARGER in the charger manager. */
+	if ((prev_chg_type != bq->chg_type ||
+	     prev_hvdcp_type != bq->hvdcp_type) && bq->chg_det_enable)
 		bq2589x_inform_charger_type(bq);
 }
 /* Huaqin add for HQ-132657 by miaozhichao at 2021/5/6 end */
@@ -1165,6 +1176,7 @@ static irqreturn_t bq2589x_irq_handler(int irq, void *data)
 	bool prev_pg;
 /* Huaqin add for K19A-309 by wangchao at 2021/5/29 start */
 	enum charger_type prev_chg_type;
+	enum hvdcp_status prev_hvdcp_type;
 /* Huaqin add for K19A-309 by wangchao at 2021/5/29 end */
 	struct bq2589x *bq = data;
 	ret = bq2589x_read_byte(bq, BQ2589X_REG_0B, &reg_val);
@@ -1192,8 +1204,10 @@ static irqreturn_t bq2589x_irq_handler(int irq, void *data)
 /* Huaqin modify for WXYFB-592 by miaozhichao at 2021/3/29 end */
 /* Huaqin add for K19A-309 by wangchao at 2021/5/29 start */
 	prev_chg_type = bq->chg_type;
+	prev_hvdcp_type = bq->hvdcp_type;
 	ret = bq2589x_get_charger_type(bq, &bq->chg_type);
-	if (!ret &&prev_chg_type != bq->chg_type)
+	if (!ret && (prev_chg_type != bq->chg_type ||
+		     prev_hvdcp_type != bq->hvdcp_type))
 		bq2589x_inform_charger_type(bq);
 /* Huaqin add for K19A-309 by wangchao at 2021/5/29 end */
 /* Huaqin add for HQ-132657 by miaozhichao at 2021/5/6 start */
