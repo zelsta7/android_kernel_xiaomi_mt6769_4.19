@@ -2625,6 +2625,10 @@ static int aal_io(enum DISP_MODULE_ENUM module, unsigned int msg,
 	if (disp_aal_check_module(module, __func__, __LINE__) == false)
 		return ret;
 
+	/* Reject requests that cannot complete when AAL is unsupported. */
+	if (!disp_aal_is_support())
+		return -EOPNOTSUPP;
+
 	switch (msg) {
 	case DISP_IOCTL_AAL_EVENTCTL:
 		if (copy_from_user(&enabled, (void *)arg,
