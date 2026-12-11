@@ -414,12 +414,110 @@ static int mt_ac_get_property(struct power_supply *psy,
 	return 0;
 }
 
+/* MIUI quick charge classification (Xiaomi power_supply ABI) */
+enum mtk_quick_charge_type {
+	MTK_QUICK_CHARGE_NORMAL = 0,
+	MTK_QUICK_CHARGE_FAST,
+	MTK_QUICK_CHARGE_FLASH,
+	MTK_QUICK_CHARGE_TURBO,
+	MTK_QUICK_CHARGE_SUPER,
+};
+
+static struct charger_manager *mt_usb_get_charger_manager(
+	struct mt_charger *mtk_chg)
+{
+	if (!mtk_chg || !mtk_chg->cti || !mtk_chg->cti->chg_consumer)
+		return NULL;
+
+	return (struct charger_manager *)mtk_chg->cti->chg_consumer->cm;
+}
+
+static int mt_usb_get_input_current_ua(struct mt_charger *mtk_chg)
+{
+	struct charger_manager *info = mt_usb_get_charger_manager(mtk_chg);
+	u32 ua = 0;
+
+	if (info && info->chg1_dev &&
+	    charger_dev_get_input_current(info->chg1_dev, &ua) == 0 && ua)
+		return ua;
+
+	ua = 0;
+	if (mtk_chg->chg1_dev &&
+	    charger_dev_get_input_current(mtk_chg->chg1_dev, &ua) == 0)
+		return ua;
+
+	return 0;
+}
+
+static int mt_usb_get_quick_charge_type(struct mt_charger *mtk_chg)
+{
+	struct charger_manager *info = mt_usb_get_charger_manager(mtk_chg);
+
+	if (mtk_chg->chg_type == CHARGER_UNKNOWN ||
+	    mtk_chg->chg_type == STANDARD_HOST ||
+	    mtk_chg->chg_type == CHARGING_HOST)
+		return MTK_QUICK_CHARGE_NORMAL;
+
+	/* Xiaomi classification: PD/HVDCP are FAST, plain DCP is NORMAL */
+	if (hvdcp_type_tmp == HVDCP || hvdcp_type_tmp == HVDCP_3)
+		return MTK_QUICK_CHARGE_FAST;
+
+	if (info && info->pd_type != MTK_PD_CONNECT_NONE &&
+	    info->pd_type != MTK_PD_CONNECT_TYPEC_ONLY_SNK)
+		return MTK_QUICK_CHARGE_FAST;
+
+	/* Another high-voltage protocol already negotiated above 5V */
+	if (battery_get_vbus() > 5500)
+		return MTK_QUICK_CHARGE_FAST;
+
+	/* Plain dedicated charger stays at 5V */
+	return MTK_QUICK_CHARGE_NORMAL;
+}
+
+static int mt_usb_get_power_max_w(struct mt_charger *mtk_chg)
+{
+	int vbus_mv = battery_get_vbus();
+	int icl_ua = mt_usb_get_input_current_ua(mtk_chg);
+	long long nw;
+
+	if (mtk_chg->chg_type == CHARGER_UNKNOWN || vbus_mv <= 0 || icl_ua <= 0)
+		return 0;
+
+	/* mV * uA = nW */
+	nw = (long long)vbus_mv * icl_ua;
+	return (int)((nw + 500000000LL) / 1000000000LL);
+}
+
+static int mt_usb_get_apdo_max_w(struct mt_charger *mtk_chg)
+{
+	struct charger_manager *info = mt_usb_get_charger_manager(mtk_chg);
+	struct adapter_power_cap cap;
+	int i, max_uw = 0;
+
+	if (!info || !info->pd_adapter ||
+	    info->pd_type != MTK_PD_CONNECT_PE_READY_SNK_APDO)
+		return 0;
+
+	memset(&cap, 0, sizeof(cap));
+	if (adapter_dev_get_cap(info->pd_adapter, MTK_PD_APDO, &cap) < 0)
+		return 0;
+
+	for (i = 0; i < cap.nr; i++) {
+		if (cap.maxwatt[i] > max_uw)
+			max_uw = cap.maxwatt[i];
+	}
+
+	return max_uw / 1000000;
+}
+
 static int mt_usb_get_property(struct power_supply *psy,
 	enum power_supply_property psp, union power_supply_propval *val)
 {
 	struct mt_charger *mtk_chg = power_supply_get_drvdata(psy);
 	struct tcpc_device *tcpc = tcpc_dev_get_by_name("type_c_port0");
 	int typec_mode = 0;
+	int vbus_mv;
+	int icl_ua;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
@@ -437,10 +535,21 @@ static int mt_usb_get_property(struct power_supply *psy,
 			val->intval = 0;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		val->intval = 500000;
+		icl_ua = mt_usb_get_input_current_ua(mtk_chg);
+		val->intval = icl_ua > 0 ? icl_ua : 500000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		val->intval = 5000000;
+		vbus_mv = battery_get_vbus();
+		val->intval = (vbus_mv > 0 ? vbus_mv : 5000) * 1000;
+		break;
+	case POWER_SUPPLY_PROP_QUICK_CHARGE_TYPE:
+		val->intval = mt_usb_get_quick_charge_type(mtk_chg);
+		break;
+	case POWER_SUPPLY_PROP_POWER_MAX:
+		val->intval = mt_usb_get_power_max_w(mtk_chg);
+		break;
+	case POWER_SUPPLY_PROP_APDO_MAX:
+		val->intval = mt_usb_get_apdo_max_w(mtk_chg);
 		break;
 	case POWER_SUPPLY_PROP_USB_OTG:
 		if (usb_otg)
@@ -665,6 +774,9 @@ static enum power_supply_property mt_usb_properties[] = {
 	POWER_SUPPLY_PROP_USB_OTG,
 	POWER_SUPPLY_PROP_TYPEC_CC_ORIENTATION,
 	POWER_SUPPLY_PROP_REAL_TYPE,
+	POWER_SUPPLY_PROP_QUICK_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_POWER_MAX,
+	POWER_SUPPLY_PROP_APDO_MAX,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
 #ifdef CONFIG_MTK_REVERSE_CHG_ENABLE
