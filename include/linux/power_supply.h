@@ -422,6 +422,10 @@ enum power_supply_property {
 #ifdef CONFIG_TARGET_PRODUCT_SELENE
 	POWER_SUPPLY_PROP_BATTERY_VENDOR,
 #endif
+	/* Xiaomi MIUI charger classification */
+	POWER_SUPPLY_PROP_QUICK_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_POWER_MAX,
+	POWER_SUPPLY_PROP_APDO_MAX,
 };
 
 enum power_supply_type {

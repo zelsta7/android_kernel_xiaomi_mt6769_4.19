@@ -560,6 +560,9 @@ static struct device_attribute power_supply_attrs[] = {
 #ifdef CONFIG_TARGET_PRODUCT_SELENE
 	POWER_SUPPLY_ATTR(battery_vendor),
 #endif
+	POWER_SUPPLY_ATTR(quick_charge_type),
+	POWER_SUPPLY_ATTR(power_max),
+	POWER_SUPPLY_ATTR(apdo_max),
 };
 
 static struct attribute *
