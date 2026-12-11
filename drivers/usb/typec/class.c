@@ -1177,8 +1177,12 @@ static ssize_t power_operation_mode_show(struct device *dev,
 					 char *buf)
 {
 	struct typec_port *port = to_typec_port(dev);
+	enum typec_pwr_opmode opmode = READ_ONCE(port->pwr_opmode);
 
-	return sprintf(buf, "%s\n", typec_pwr_opmodes[port->pwr_opmode]);
+	if ((unsigned int)opmode >= ARRAY_SIZE(typec_pwr_opmodes))
+		return -EINVAL;
+
+	return sprintf(buf, "%s\n", typec_pwr_opmodes[opmode]);
 }
 static DEVICE_ATTR_RO(power_operation_mode);
 
@@ -1385,6 +1389,9 @@ void typec_set_pwr_opmode(struct typec_port *port,
 			  enum typec_pwr_opmode opmode)
 {
 	struct device *partner_dev;
+
+	if ((unsigned int)opmode >= ARRAY_SIZE(typec_pwr_opmodes))
+		return;
 
 	if (port->pwr_opmode == opmode)
 		return;
