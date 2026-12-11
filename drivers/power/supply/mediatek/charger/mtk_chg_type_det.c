@@ -407,6 +407,14 @@ static int mt_ac_get_property(struct power_supply *psy,
 			(mtk_chg->chg_type == CHARGING_HOST))
 			val->intval = 0;
 		break;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		/* Health reads limits from the online AC supply for wall chargers. */
+		if (!mtk_chg->usb_psy) {
+			val->intval = 0;
+			break;
+		}
+		return power_supply_get_property(mtk_chg->usb_psy, psp, val);
 	default:
 		return -EINVAL;
 	}
@@ -608,6 +616,12 @@ static int mt_usb_get_property(struct power_supply *psy,
 		case  STANDARD_CHARGER:
 			val->intval = POWER_SUPPLY_TYPE_USB_DCP;
 			break;
+		case NONSTANDARD_CHARGER:
+		case APPLE_2_1A_CHARGER:
+		case APPLE_1_0A_CHARGER:
+		case APPLE_0_5A_CHARGER:
+			val->intval = POWER_SUPPLY_TYPE_USB_FLOAT;
+			break;
 		default:
 			val->intval = POWER_SUPPLY_TYPE_UNKNOWN;
 			break;
@@ -785,6 +799,8 @@ static enum power_supply_property mt_charger_properties[] = {
 
 static enum power_supply_property mt_ac_properties[] = {
 	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
 };
 
 static enum power_supply_property mt_usb_properties[] = {
