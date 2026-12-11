@@ -8368,6 +8368,10 @@ static long ISP_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 		/* Fall through */
 	case ISP_GET_CUR_ISP_CLOCK:
 		/* Fall through */
+#ifndef CONFIG_MTK_CAMERA_ISP_PM_QOS_NO_PORT_BW
+	case ISP_SET_PM_QOS_INFO_LEGACY:
+		/* Fall through */
+#endif
 	case ISP_SET_PM_QOS_INFO:
 		/* Fall through */
 	case ISP_SET_PM_QOS:
@@ -8490,12 +8494,19 @@ static long ISP_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 			}
 		}
 		break;
+#ifndef CONFIG_MTK_CAMERA_ISP_PM_QOS_NO_PORT_BW
+	case ISP_SET_PM_QOS_INFO_LEGACY:
+#endif
 	case ISP_SET_PM_QOS_INFO:
 		{
-			struct ISP_PM_QOS_INFO_STRUCT pm_qos_info;
+			struct ISP_PM_QOS_INFO_STRUCT pm_qos_info = { 0 };
+			size_t qos_size = sizeof(pm_qos_info);
+
+			if (Cmd == ISP_SET_PM_QOS_INFO_LEGACY)
+				qos_size = sizeof(unsigned int) * 3;
 
 			if (copy_from_user(&pm_qos_info, (void *)Param,
-			    sizeof(struct ISP_PM_QOS_INFO_STRUCT)) == 0) {
+			    qos_size) == 0) {
 
 				if (pm_qos_info.module <
 				      ISP_IRQ_TYPE_INT_CAM_A_ST ||
@@ -9001,26 +9012,28 @@ static long ISP_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 		}
 		LOG_NOTICE("ISP_SET_SEC_ENABLE sec_on = %d\n", sec_on);
 		break;
-	case ISP_SET_VIR_CQCNT:
-		spin_lock((spinlock_t *)(&virtual_cqcnt_lock));
-		if (copy_from_user(&g_virtual_cq_cnt, (void *)Param,
-			sizeof(unsigned int)*2) == 0) {
-			LOG_DBG("From hw_module:%d Virtual CQ count from user land : %d\n",
-				g_virtual_cq_cnt[0], g_virtual_cq_cnt[1]);
-		} else {
-			LOG_DBG(
-				"Virtual CQ count copy_from_user failed\n");
+	case ISP_SET_VIR_CQCNT_LEGACY:
+	case ISP_SET_VIR_CQCNT: {
+		unsigned int cq_count[2];
+
+		if (copy_from_user(cq_count, (void *)Param, sizeof(cq_count))) {
 			Ret = -EFAULT;
+			break;
 		}
-		if(g_virtual_cq_cnt[0] == 0){
-			g_virtual_cq_cnt_a = g_virtual_cq_cnt[1];
-			LOG_DBG("Update Virtual CQ cnt for hw_module:0\n");
-		}else if(g_virtual_cq_cnt[0] == 1){
-			g_virtual_cq_cnt_b = g_virtual_cq_cnt[1];
-			LOG_DBG("Update Virtual CQ cnt for hw_module:1\n");
+		if (cq_count[0] > 1) {
+			Ret = -EINVAL;
+			break;
 		}
+		spin_lock((spinlock_t *)(&virtual_cqcnt_lock));
+		g_virtual_cq_cnt[0] = cq_count[0];
+		g_virtual_cq_cnt[1] = cq_count[1];
+		if (cq_count[0] == 0)
+			g_virtual_cq_cnt_a = cq_count[1];
+		else
+			g_virtual_cq_cnt_b = cq_count[1];
 		spin_unlock((spinlock_t *)(&virtual_cqcnt_lock));
 		break;
+	}
 	default:
 	{
 		LOG_NOTICE("Unknown Cmd(%d)\n", Cmd);
@@ -9498,9 +9511,13 @@ static long ISP_ioctl_compat(struct file *filp, unsigned int cmd,
 	case ISP_DFS_UPDATE:
 	case ISP_GET_SUPPORTED_ISP_CLOCKS:
 	case ISP_GET_CUR_ISP_CLOCK:
+#ifndef CONFIG_MTK_CAMERA_ISP_PM_QOS_NO_PORT_BW
+	case ISP_SET_PM_QOS_INFO_LEGACY:
+#endif
 	case ISP_SET_PM_QOS_INFO:
 	case ISP_SET_PM_QOS:
 	case ISP_SET_SEC_DAPC_REG:
+	case ISP_SET_VIR_CQCNT_LEGACY:
 	case ISP_SET_VIR_CQCNT:
 		return filp->f_op->unlocked_ioctl(filp, cmd, arg);
 	default:

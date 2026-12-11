@@ -769,6 +769,9 @@ enum ISP_HALT_DMA_ENUM {
 	_IOWR(ISP_MAGIC, ISP_CMD_SET_PM_QOS, unsigned int)
 #define ISP_SET_PM_QOS_INFO         \
 	_IOWR(ISP_MAGIC, ISP_CMD_SET_PM_QOS_INFO, struct ISP_PM_QOS_INFO_STRUCT)
+/* The original mt6768 HAL passes only bw_value, module and fps. */
+#define ISP_SET_PM_QOS_INFO_LEGACY   \
+	_IOWR(ISP_MAGIC, ISP_CMD_SET_PM_QOS_INFO, unsigned int[3])
 #define ISP_REGISTER_IRQ_USER_KEY   \
 	_IOR(ISP_MAGIC, ISP_CMD_REGISTER_IRQ_USER_KEY,\
 					   struct ISP_REGISTER_USERKEY_STRUCT)
@@ -811,6 +814,9 @@ enum ISP_HALT_DMA_ENUM {
 	_IOW(ISP_MAGIC, ISP_CMD_SET_SEC_ENABLE, unsigned int)
 #define ISP_SET_VIR_CQCNT \
 	_IOWR(ISP_MAGIC, ISP_CMD_SET_VIR_CQCNT, unsigned int)
+/* Legacy HALs use command 44 with READ|WRITE, distinct from SEC_ENABLE. */
+#define ISP_SET_VIR_CQCNT_LEGACY \
+	_IOWR(ISP_MAGIC, 44, unsigned int)
 
 #ifdef CONFIG_COMPAT
 #define COMPAT_ISP_READ_REGISTER      \
@@ -867,4 +873,3 @@ int32_t ISP_EndGCECallback(uint32_t taskID, uint32_t regCount,
 				uint32_t *regValues);
 
 #endif
-
