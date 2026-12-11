@@ -557,7 +557,10 @@ void mt_usb_disconnect_v1(void)
 {
 	pr_info("%s  in mtk extcon\n", __func__);
 #ifdef CONFIG_TCPC_CLASS
-	/* disconnect by tcpc notifier */
+	/* Charger detection owns the device role when Type-C sink is bypassed. */
+	if (g_extcon && g_extcon->bypss_typec_sink &&
+	    g_extcon->c_role == DUAL_PROP_DR_DEVICE)
+		issue_connection_work(DUAL_PROP_DR_NONE);
 #else
 	issue_connection_work(DUAL_PROP_DR_NONE);
 #endif
