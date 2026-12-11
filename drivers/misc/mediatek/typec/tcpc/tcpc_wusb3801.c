@@ -1011,11 +1011,11 @@ static int wusb3801_i2c_probe(struct i2c_client *client,
 	}
 	chip->dev = &client->dev;
 	chip->client = client;
-#ifdef __TEST_CC_PATCH_
+#ifdef __TEST_CC_PATCH__
 	chip->cc_sts = 0xFF;
 	chip->cc_test_flag = 0;
 	chip->dev_sub_id = dev_sub_id;
-	 typec_cc_orientation = 0;
+	typec_cc_orientation = 0;
 #endif /* __TEST_CC_PATCH__ */
 	sema_init(&chip->io_lock, 1);
 	sema_init(&chip->suspend_lock, 1);
