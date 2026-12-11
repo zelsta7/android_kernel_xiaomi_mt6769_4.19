@@ -1168,6 +1168,14 @@ unsigned long long disp_lp_set_idle_check_interval(
 	return old_interval;
 }
 
+static unsigned long long disp_idle_elapsed_ns(unsigned long long last_kick)
+{
+	unsigned long long now = sched_clock();
+
+	/* Treat a kick newer than the clock sample as a fresh kick. */
+	return now >= last_kick ? now - last_kick : 0;
+}
+
 static int _primary_path_idlemgr_monitor_thread(void *data)
 {
 	int ret = 0;
@@ -1179,8 +1187,8 @@ static int _primary_path_idlemgr_monitor_thread(void *data)
 		ret = wait_event_interruptible(idlemgr_pgc->idlemgr_wait_queue,
 			atomic_read(&idlemgr_task_wakeup));
 
-		time_diff = sched_clock() -
-			idlemgr_pgc->idlemgr_last_kick_time;
+		time_diff = disp_idle_elapsed_ns(
+			READ_ONCE(idlemgr_pgc->idlemgr_last_kick_time));
 		if (time_diff >= idle_check_interval * 1000 * 1000)
 			interval = 0;
 		else {
@@ -1221,7 +1229,8 @@ static int _primary_path_idlemgr_monitor_thread(void *data)
 			continue;
 		}
 #endif
-		time_diff = sched_clock() - idlemgr_pgc->idlemgr_last_kick_time;
+		time_diff = disp_idle_elapsed_ns(
+			READ_ONCE(idlemgr_pgc->idlemgr_last_kick_time));
 		if (time_diff < idle_check_interval * 1000 * 1000) {
 			/* kicked in 100ms, it's not idle */
 			primary_display_manual_unlock();
@@ -1726,7 +1735,8 @@ static int _external_path_idlemgr_monitor_thread(void *data)
 			continue;
 		}
 
-		diff = sched_clock() - idlemgr_pgc->ext_idlemgr_last_kick_time;
+		diff = disp_idle_elapsed_ns(
+			READ_ONCE(idlemgr_pgc->ext_idlemgr_last_kick_time));
 		if ((diff  / 1000) < 100 * 1000) {
 			/* kicked in 100ms, it's not idle */
 			ext_disp_manual_unlock();
@@ -1823,4 +1833,3 @@ void external_display_idlemgr_kick(const char *source, int need_lock)
 }
 
 #endif
-
