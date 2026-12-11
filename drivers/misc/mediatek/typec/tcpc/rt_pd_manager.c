@@ -61,6 +61,20 @@ void __attribute__((weak)) usb_dpdm_pulldown(bool enable)
 	pr_notice("%s is not defined\n", __func__);
 }
 
+static enum typec_pwr_opmode typec_sink_pwr_opmode(uint8_t rp_level)
+{
+	switch (rp_level) {
+	case TYPEC_CC_VOLT_SNK_1_5:
+		return TYPEC_PWR_MODE_1_5A;
+	case TYPEC_CC_VOLT_SNK_3_0:
+		return TYPEC_PWR_MODE_3_0A;
+	case TYPEC_CC_VOLT_SNK_DFT:
+	default:
+		/* Some Type-C controllers do not report an Rp current level. */
+		return TYPEC_PWR_MODE_USB;
+	}
+}
+
 static int pd_tcp_notifier_call(struct notifier_block *nb,
 				unsigned long event, void *data)
 {
@@ -125,8 +139,7 @@ static int pd_tcp_notifier_call(struct notifier_block *nb,
 			typec_set_data_role(rpmd->typec_port, TYPEC_DEVICE);
 			typec_set_pwr_role(rpmd->typec_port, TYPEC_SINK);
 			typec_set_pwr_opmode(rpmd->typec_port,
-					     noti->typec_state.rp_level -
-					     TYPEC_CC_VOLT_SNK_DFT);
+				typec_sink_pwr_opmode(noti->typec_state.rp_level));
 			typec_set_vconn_role(rpmd->typec_port, TYPEC_SINK);
 		} else if ((old_state == TYPEC_ATTACHED_SNK ||
 			    old_state == TYPEC_ATTACHED_NORP_SRC ||
