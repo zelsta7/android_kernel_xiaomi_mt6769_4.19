@@ -605,10 +605,11 @@ bool ged_dvfs_gpu_freq_commit(unsigned long ui32NewFreqID,
 		if (ui32NewFreqID < mt_gpufreq_get_thermal_limit_index()) {
 			ui32NewFreqID = mt_gpufreq_get_thermal_limit_index();
 			g_CommitType = MTK_GPU_DVFS_TYPE_THERMAL;
-			ged_log_perf_trace_counter("gpu_limit_idx",
-				(long long)
-				mt_gpufreq_get_thermal_limit_index(),
-				5566, 0, 0);
+			if (unlikely(READ_ONCE(ged_log_perf_trace_enable)))
+				ged_log_perf_trace_counter("gpu_limit_idx",
+					(long long)
+					mt_gpufreq_get_thermal_limit_index(),
+					5566, 0, 0);
 		}
 
 		g_ulCommitFreq = mt_gpufreq_get_freq_by_idx(ui32NewFreqID);
@@ -648,13 +649,16 @@ bool ged_dvfs_gpu_freq_commit(unsigned long ui32NewFreqID,
 #endif /* CONFIG_MTK_GPU_OPP_STATS_SUPPORT */
 			}
 		}
-		ged_log_perf_trace_counter("gpu_freq",
-			(long long)(mt_gpufreq_get_cur_freq() / 1000),
-			5566, 0, 0);
-		ged_log_perf_trace_counter("gpu_freq_max",
-			(long long)(mt_gpufreq_get_freq_by_idx(
-			mt_gpufreq_get_cur_ceiling_idx()) / 1000),
-			5566, 0, 0);
+		/* These hardware queries only supply optional trace counters. */
+		if (unlikely(READ_ONCE(ged_log_perf_trace_enable))) {
+			ged_log_perf_trace_counter("gpu_freq",
+				(long long)(mt_gpufreq_get_cur_freq() / 1000),
+				5566, 0, 0);
+			ged_log_perf_trace_counter("gpu_freq_max",
+				(long long)(mt_gpufreq_get_freq_by_idx(
+				mt_gpufreq_get_cur_ceiling_idx()) / 1000),
+				5566, 0, 0);
+		}
 	}
 
 	return bCommited;
