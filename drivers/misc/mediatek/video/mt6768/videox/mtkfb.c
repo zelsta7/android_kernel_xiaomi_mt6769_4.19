@@ -191,6 +191,11 @@ static int _parse_tag_videolfb(void);
 static void mtkfb_late_resume(void);
 static void mtkfb_early_suspend(void);
 
+#if defined(CONFIG_MTK_LEDS)
+/* Backlight re-apply after suspend/idle (see mtk_leds_drv.c) */
+extern int mt65xx_leds_restore_brightness(void);
+#endif
+
 /* begin modify for unlock speed */
 #define WAIT_RESUME_TIMEOUT 200
 #define WAIT_SUSPEND_TIMEOUT 1500
@@ -3152,6 +3157,19 @@ static void mtkfb_late_resume(void)
 	DISPMSG("[FB Driver] enter late_resume\n");
 
 	ret = primary_display_resume();
+
+#if !defined(CONFIG_MTK_AAL_SUPPORT) && defined(CONFIG_MTK_LEDS)
+	/*
+	 * Without AAL there is no service that re-writes the backlight
+	 * after a suspend/idle cycle, and the LM3697/KTD3137 may still be
+	 * disabled. Re-apply the cached level once the path is alive.
+	 * Do this even if resume reported the path as busy: the panel is
+	 * already running in that case and returning early here is what
+	 * leaves the screen dark.
+	 */
+	if (primary_get_state() == DISP_ALIVE)
+		mt65xx_leds_restore_brightness();
+#endif
 
 	if (ret) {
 		DISPERR("primary display resume failed\n");

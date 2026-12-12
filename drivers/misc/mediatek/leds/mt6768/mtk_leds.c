@@ -884,8 +884,15 @@ void mt_mt65xx_led_set(struct led_classdev *led_cdev, enum led_brightness level)
 	/* unsigned long flags; */
 	/* spin_lock_irqsave(&leds_lock, flags); */
 
-	/* do something only when level is changed */
-	if (led_data->level == level) {
+	/*
+	 * do something only when level is changed.
+	 * The LCD backlight is an external chip (LM3697/KTD3137) that can
+	 * lose its state (power rail, panel resume, failed I2C transfer)
+	 * without this cache noticing. Always re-apply it so that a write
+	 * of the same level really reaches the hardware again.
+	 */
+	if (led_data->level == level &&
+	    strcmp(led_data->cust.name, "lcd-backlight") != 0) {
 		LEDS_DEBUG("no level change,do nothing\n");
 		return;
 	}
