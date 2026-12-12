@@ -2449,10 +2449,16 @@ GED_ERROR ged_kpi_dequeue_buffer_ts(int pid, u64 ullWdnd, int i32FrameID,
 
 	psSyncFence = sync_file_get_fence(fence_fd);
 
+	if (!psSyncFence) {
+		ged_kpi_timeD(pid, ullWdnd, i32FrameID, isSF);
+		return ged_kpi_timeP(pid, ullWdnd, i32FrameID);
+	}
+
 	psMonitor =
 	(struct GED_KPI_GPU_TS *)ged_alloc(sizeof(struct GED_KPI_GPU_TS));
 
 	if (!psMonitor) {
+		dma_fence_put(psSyncFence);
 		pr_info("[GED_KPI]: GED_ERROR_OOM in %s\n",
 			__func__);
 		return GED_ERROR_OOM;
@@ -2465,18 +2471,13 @@ GED_ERROR ged_kpi_dequeue_buffer_ts(int pid, u64 ullWdnd, int i32FrameID,
 	psMonitor->ullWdnd = ullWdnd;
 	psMonitor->i32FrameID = i32FrameID;
 
-	if (psMonitor->psSyncFence == NULL) {
+	ret = dma_fence_add_callback(psMonitor->psSyncFence,
+		&psMonitor->sSyncWaiter, ged_kpi_pre_fence_sync_cb);
+
+	if (ret < 0) {
+		dma_fence_put(psMonitor->psSyncFence);
 		ged_free(psMonitor, sizeof(struct GED_KPI_GPU_TS));
 		ret = ged_kpi_timeP(pid, ullWdnd, i32FrameID);
-	} else {
-		ret = dma_fence_add_callback(psMonitor->psSyncFence,
-			&psMonitor->sSyncWaiter, ged_kpi_pre_fence_sync_cb);
-
-		if (ret < 0) {
-			dma_fence_put(psMonitor->psSyncFence);
-			ged_free(psMonitor, sizeof(struct GED_KPI_GPU_TS));
-			ret = ged_kpi_timeP(pid, ullWdnd, i32FrameID);
-		}
 	}
 	return ret;
 #else
@@ -2497,13 +2498,19 @@ GED_ERROR ged_kpi_queue_buffer_ts(int pid, u64 ullWdnd, int i32FrameID,
 	ret = ged_kpi_time1(pid, ullWdnd, i32FrameID, QedBuffer_length,
 		(void *)psSyncFence);
 
-	if (ret != GED_OK)
+	if (ret != GED_OK) {
+		dma_fence_put(psSyncFence);
 		return ret;
+	}
+
+	if (!psSyncFence)
+		return ged_kpi_time2(pid, ullWdnd, i32FrameID);
 
 	psMonitor =
 	(struct GED_KPI_GPU_TS *)ged_alloc(sizeof(struct GED_KPI_GPU_TS));
 
 	if (!psMonitor) {
+		dma_fence_put(psSyncFence);
 		pr_info("[GED_KPI]: GED_ERROR_OOM in %s\n",
 			__func__);
 		return GED_ERROR_OOM;
@@ -2514,20 +2521,13 @@ GED_ERROR ged_kpi_queue_buffer_ts(int pid, u64 ullWdnd, int i32FrameID,
 	psMonitor->ullWdnd = ullWdnd;
 	psMonitor->i32FrameID = i32FrameID;
 
-	if (psMonitor->psSyncFence == NULL) {
+	ret = dma_fence_add_callback(psMonitor->psSyncFence,
+		&psMonitor->sSyncWaiter, ged_kpi_gpu_3d_fence_sync_cb);
+
+	if (ret < 0) {
+		dma_fence_put(psMonitor->psSyncFence);
 		ged_free(psMonitor, sizeof(struct GED_KPI_GPU_TS));
 		ret = ged_kpi_time2(pid, ullWdnd, i32FrameID);
-	} else {
-
-		ret = dma_fence_add_callback(psMonitor->psSyncFence
-			, &psMonitor->sSyncWaiter
-			, ged_kpi_gpu_3d_fence_sync_cb);
-
-		if (ret < 0) {
-			dma_fence_put(psMonitor->psSyncFence);
-			ged_free(psMonitor, sizeof(struct GED_KPI_GPU_TS));
-			ret = ged_kpi_time2(pid, ullWdnd, i32FrameID);
-		}
 	}
 	return ret;
 #else
