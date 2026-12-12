@@ -12,12 +12,18 @@
 #include "mt-plat/aee.h"
 #endif
 
+#ifndef ANDROID_LOG_INFO
+#define ANDROID_LOG_INFO 4
+#define ANDROID_LOG_WARN 5
+#endif
+
 #define DISP_LOG_PRINT(level, sub_module, fmt, args...)			\
-	dprec_logger_pr(DPREC_LOGGER_DEBUG, fmt, ##args)
+	DPREC_LOG((level) >= ANDROID_LOG_WARN ? DPREC_LOGGER_ERROR : \
+		DPREC_LOGGER_DEBUG, fmt, ##args)
 
 #define DISPINFO(string, args...)					\
 	do {								\
-		dprec_logger_pr(DPREC_LOGGER_DEBUG, string, ##args);	\
+		DPREC_LOG(DPREC_LOGGER_DEBUG, string, ##args);	\
 		if (g_mobilelog) \
 			pr_debug("[DISP]"string, ##args);		\
 	} while (0)
@@ -50,7 +56,7 @@
 
 #define DISPPR_FENCE(string, args...)					\
 	do {								\
-		dprec_logger_pr(DPREC_LOGGER_FENCE, string, ##args);	\
+		DPREC_LOG(DPREC_LOGGER_FENCE, string, ##args);	\
 		if (g_mobilelog)					\
 			pr_info("fence/"string, ##args);		\
 	} while (0)
@@ -64,21 +70,21 @@
 
 #define DISPFUNC()							\
 	do {								\
-		dprec_logger_pr(DPREC_LOGGER_DEBUG, "func|%s\n", __func__); \
+		DPREC_LOG(DPREC_LOGGER_DEBUG, "func|%s\n", __func__); \
 		if (g_mobilelog)					\
 			pr_info("[DISP]func|%s\n", __func__);		\
 	} while (0)
 
 #define DISPFUNCSTART()							\
 	do {								\
-		dprec_logger_pr(DPREC_LOGGER_DEBUG, "func|%s START\n", __func__); \
+		DPREC_LOG(DPREC_LOGGER_DEBUG, "func|%s START\n", __func__); \
 		if (g_mobilelog)					\
 			pr_info("[DISP]mt6382 %s start, line:%d", __func__, __LINE__);\
 	} while (0)
 
 #define DISPFUNCEND()							\
 	do {								\
-		dprec_logger_pr(DPREC_LOGGER_DEBUG, "func|%s END\n", __func__); \
+		DPREC_LOG(DPREC_LOGGER_DEBUG, "func|%s END\n", __func__); \
 		if (g_mobilelog)					\
 			pr_info("[DISP]mt6382 %s end, line:%d", __func__, __LINE__);\
 	} while (0)

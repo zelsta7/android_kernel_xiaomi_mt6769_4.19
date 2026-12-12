@@ -860,7 +860,7 @@ static void ged_kpi_statistics_and_remove(struct GED_KPI_HEAD *psHead,
 	psKPI->cpu_gpu_info.gpu.dvfs_loading_mode = dvfs_loading_mode;
 #endif /* GED_ENABLE_DVFS_LOADING_MODE */
 	/* statistics */
-	ged_log_buf_print(ghLogBuf_KPI,
+	GED_DIAGNOSTIC_LOG(ghLogBuf_KPI,
 		"%d,%llu,%lu,%lu,%lu,%llu,%llu,%llu,%llu,%llu,%llu,%lu,%d,%d,%lld,%d,%lld,%d,%lu,%lu,%lu,%d,%lu,%lu,%lu,%u,%u,%u,%d,%d,%d,%d,%d,%d",
 		psHead->pid,
 		psHead->ullWnd,
@@ -2653,7 +2653,7 @@ GED_ERROR ged_kpi_system_init(void)
 #ifdef MTK_GED_KPI
 	unsigned long flags;
 
-#ifndef GED_BUFFER_LOG_DISABLE
+#if !defined(GED_BUFFER_LOG_DISABLE) && !defined(GED_DIAGNOSTIC_LOG_DISABLE)
 	ghLogBuf_KPI = ged_log_buf_alloc(GED_KPI_DEFAULT_FPS * 10,
 		300 * GED_KPI_DEFAULT_FPS * 10,
 		GED_LOG_BUF_TYPE_RINGBUFFER, NULL, "KPI");

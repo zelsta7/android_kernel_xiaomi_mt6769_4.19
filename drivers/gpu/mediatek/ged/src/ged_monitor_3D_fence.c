@@ -60,7 +60,7 @@ static void ged_sync_cb(struct dma_fence *sFence, struct dma_fence_cb *waiter)
 	psMonitor = GED_CONTAINER_OF(waiter,
 		struct GED_MONITOR_3D_FENCE, sSyncWaiter);
 
-	ged_log_buf_print(ghLogBuf_DVFS,
+	GED_DIAGNOSTIC_LOG(ghLogBuf_DVFS,
 		"[-] ged_monitor_3D_fence_done (ts=%llu) %p",
 		t, psMonitor->psSyncFence);
 
@@ -72,7 +72,7 @@ static void ged_monitor_3D_fence_work_cb(struct work_struct *psWork)
 	struct GED_MONITOR_3D_FENCE *psMonitor;
 
 #ifdef GED_DEBUG_MONITOR_3D_FENCE
-	ged_log_buf_print(ghLogBuf_GED, "ged_monitor_3D_fence_work_cb");
+	GED_DIAGNOSTIC_LOG(ghLogBuf_GED, "ged_monitor_3D_fence_work_cb");
 #endif
 
 
@@ -82,7 +82,7 @@ static void ged_monitor_3D_fence_work_cb(struct work_struct *psWork)
 		if (mtk_get_bottom_gpu_freq(&uiFreqLevelID)) {
 			if (uiFreqLevelID > 0 && ged_monitor_3D_fence_switch) {
 #ifdef GED_DEBUG_MONITOR_3D_FENCE
-				ged_log_buf_print(ghLogBuf_GED,
+				GED_DIAGNOSTIC_LOG(ghLogBuf_GED,
 					"mtk_set_bottom_gpu_freq(0)");
 #endif
 				mtk_set_bottom_gpu_freq(0);
@@ -124,7 +124,7 @@ GED_ERROR ged_monitor_3D_fence_add(int fence_fd)
 		ged_alloc(sizeof(struct GED_MONITOR_3D_FENCE));
 
 #ifdef GED_DEBUG_MONITOR_3D_FENCE
-	ged_log_buf_print(ghLogBuf_GED, "[+]$s", __func__);
+	GED_DIAGNOSTIC_LOG(ghLogBuf_GED, "[+]%s", __func__);
 #endif
 
 	if (!psMonitor)
@@ -144,12 +144,12 @@ GED_ERROR ged_monitor_3D_fence_add(int fence_fd)
 	err = dma_fence_add_callback(psMonitor->psSyncFence,
 		&psMonitor->sSyncWaiter, ged_sync_cb);
 
-	ged_log_buf_print(ghLogBuf_DVFS,
+	GED_DIAGNOSTIC_LOG(ghLogBuf_DVFS,
 		"[+] %s (ts=%llu) %p", __func__, t, psDebugAddress);
 
 
 #ifdef GED_DEBUG_MONITOR_3D_FENCE
-	ged_log_buf_print(ghLogBuf_GED,
+	GED_DIAGNOSTIC_LOG(ghLogBuf_GED,
 		"dma_fence_add_callback, err = %d", err);
 #endif
 
@@ -180,7 +180,7 @@ GED_ERROR ged_monitor_3D_fence_add(int fence_fd)
 		GED_LOGD("[+]3D fences count = %d\n", atomic_read(&g_i32Count));
 
 #ifdef GED_DEBUG_MONITOR_3D_FENCE
-	ged_log_buf_print(ghLogBuf_GED,
+	GED_DIAGNOSTIC_LOG(ghLogBuf_GED,
 		"[-]%s, count = %d", __func__,
 		atomic_read(&g_i32Count));
 #endif

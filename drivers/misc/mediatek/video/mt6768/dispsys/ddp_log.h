@@ -20,7 +20,7 @@
 
 #define DISP_LOG_I(fmt, args...)					\
 	do {								\
-		dprec_logger_pr(DPREC_LOGGER_DEBUG, fmt, ##args);	\
+		DPREC_LOG(DPREC_LOGGER_DEBUG, fmt, ##args);	\
 		if (g_mobilelog)					\
 			pr_err("[DDP/"LOG_TAG"]"fmt, ##args);		\
 	} while (0)
@@ -41,7 +41,7 @@
 
 #define DISP_LOG_W(fmt, args...)					\
 	do {								\
-		dprec_logger_pr(DPREC_LOGGER_DEBUG, fmt, ##args);	\
+		dprec_logger_pr(DPREC_LOGGER_ERROR, fmt, ##args);	\
 		pr_err("[DDP/"LOG_TAG"]warn:"fmt, ##args);		\
 	} while (0)
 

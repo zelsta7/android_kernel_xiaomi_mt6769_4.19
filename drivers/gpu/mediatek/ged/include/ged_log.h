@@ -53,6 +53,17 @@ GED_ERROR
 ged_log_buf_print2(GED_LOG_BUF_HANDLE hLogBuf, int i32LogAttrs,
 	const char *fmt, ...) GED_LOG_BUF_FORMAT_PRINTF(3, 4);
 
+/* Keep format checking without evaluating unused diagnostic arguments. */
+#if defined(GED_BUFFER_LOG_DISABLE) || defined(GED_DIAGNOSTIC_LOG_DISABLE)
+#define GED_DIAGNOSTIC_LOG(...) \
+	do { if (0) ged_log_buf_print(__VA_ARGS__); } while (0)
+#define GED_DIAGNOSTIC_LOG2(...) \
+	do { if (0) ged_log_buf_print2(__VA_ARGS__); } while (0)
+#else
+#define GED_DIAGNOSTIC_LOG(...) ged_log_buf_print(__VA_ARGS__)
+#define GED_DIAGNOSTIC_LOG2(...) ged_log_buf_print2(__VA_ARGS__)
+#endif
+
 GED_ERROR ged_log_system_init(void);
 
 void ged_log_system_exit(void);

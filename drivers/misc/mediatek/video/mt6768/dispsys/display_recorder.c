@@ -54,6 +54,10 @@ enum DPREC_DEBUG_BIT_ENUM {
 };
 static struct dprec_debug_control _control = { 0 };
 
+bool dprec_debug_log = IS_ENABLED(CONFIG_MTK_ENG_BUILD);
+module_param_named(debug_log, dprec_debug_log, bool, 0644);
+MODULE_PARM_DESC(debug_log, "Record verbose display and fence messages");
+
 unsigned int gCapturePriLayerEnable;
 unsigned int gCaptureWdmaLayerEnable;
 unsigned int gCaptureRdmaLayerEnable;
@@ -1307,7 +1311,7 @@ int dprec_logger_pr(unsigned int type, char *fmt, ...)
 {
 	int n = 0;
 	unsigned long flags = 0;
-	uint64_t time = get_current_time_us();
+	uint64_t time;
 	unsigned long rem_nsec;
 	char **buf_arr;
 	char *buf = NULL;
@@ -1316,9 +1320,13 @@ int dprec_logger_pr(unsigned int type, char *fmt, ...)
 	if (type >= DPREC_LOGGER_PR_NUM)
 		return -1;
 
+	if (!dprec_log_enabled(type))
+		return 0;
+
 	if (!is_buffer_init)
 		return -1;
 
+	time = get_current_time_us();
 	spin_lock_irqsave(&dprec_logger_spinlock, flags);
 	if (dprec_logger_buffer[type].len < 128) {
 		dprec_logger_buffer[type].id++;
@@ -1654,4 +1662,3 @@ int dprec_option_enabled(void)
 {
 	return _control.overall_switch;
 }
-

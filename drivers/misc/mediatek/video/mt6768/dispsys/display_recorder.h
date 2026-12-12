@@ -7,6 +7,7 @@
 #define _DISPLAY_RECOREDR_H_
 
 #include <linux/types.h>
+#include <linux/compiler.h>
 #include "mmprofile.h"
 #include "mmprofile_function.h"
 #include "ddp_info.h"
@@ -155,6 +156,21 @@ enum DPREC_LOGGER_PR_TYPE {
 	DPREC_LOGGER_STATUS,
 	DPREC_LOGGER_PR_NUM
 };
+
+extern bool dprec_debug_log;
+
+static inline bool dprec_log_enabled(unsigned int type)
+{
+	return (type != DPREC_LOGGER_DEBUG && type != DPREC_LOGGER_FENCE) ||
+		READ_ONCE(dprec_debug_log);
+}
+
+/* Check before evaluating diagnostic arguments on normal frame paths. */
+#define DPREC_LOG(type, fmt, args...) \
+	do { \
+		if (dprec_log_enabled(type)) \
+			dprec_logger_pr(type, fmt, ##args); \
+	} while (0)
 
 
 #define DPREC_ERROR_LOG_BUFFER_LENGTH (1024*8)

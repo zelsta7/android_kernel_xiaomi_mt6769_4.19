@@ -649,7 +649,7 @@ static int battery_get_property(struct power_supply *psy,
 #else
 		type = get_charger_type();
 #endif
-		pr_err("ljj charger_dev_get_charger_type = %d\n",type);
+		pr_debug("ljj charger_dev_get_charger_type = %d\n", type);
 #ifndef CONFIG_TARGET_PRODUCT_SELENE
 		if (type > 3 || type < 0)
 #else

@@ -476,6 +476,10 @@ static int ged_pdrv_probe(struct platform_device *pdev)
 	}
 
 #ifndef GED_BUFFER_LOG_DISABLE
+	/* Preserve the userspace HWC failure channel in release builds. */
+	ghLogBuf_HWC_ERR = ged_log_buf_alloc(2048, 2048 * 128,
+		GED_LOG_BUF_TYPE_RINGBUFFER, GED_LOG_BUF_COMMON_HWC_ERR, NULL);
+#ifndef GED_DIAGNOSTIC_LOG_DISABLE
 	ghLogBuf_GPU = ged_log_buf_alloc(512, 128 * 512,
 		GED_LOG_BUF_TYPE_RINGBUFFER, "GPU_FENCE", NULL);
 
@@ -486,8 +490,6 @@ static int ged_pdrv_probe(struct platform_device *pdev)
 		GED_LOG_BUF_TYPE_RINGBUFFER, "GED internal", NULL);
 #endif
 
-	ghLogBuf_HWC_ERR = ged_log_buf_alloc(2048, 2048 * 128,
-		GED_LOG_BUF_TYPE_RINGBUFFER, GED_LOG_BUF_COMMON_HWC_ERR, NULL);
 	ghLogBuf_HWC = ged_log_buf_alloc(4096, 128 * 4096,
 		GED_LOG_BUF_TYPE_RINGBUFFER, GED_LOG_BUF_COMMON_HWC, NULL);
 	ghLogBuf_FENCE = ged_log_buf_alloc(256, 128 * 256,
@@ -504,7 +506,9 @@ static int ged_pdrv_probe(struct platform_device *pdev)
 
 	gpufreq_ged_log = ged_log_buf_alloc(1024, 64 * 1024,
 			GED_LOG_BUF_TYPE_RINGBUFFER, "gfreq", "gfreq");
-#else
+#endif /* GED_DIAGNOSTIC_LOG_DISABLE */
+#endif /* GED_BUFFER_LOG_DISABLE */
+#if defined(GED_BUFFER_LOG_DISABLE) || defined(GED_DIAGNOSTIC_LOG_DISABLE)
 	ghLogBuf_GPU = 0;
 
 #ifdef GED_DEBUG
@@ -512,7 +516,9 @@ static int ged_pdrv_probe(struct platform_device *pdev)
 	ghLogBuf_GED = 0;
 #endif
 
+#ifdef GED_BUFFER_LOG_DISABLE
 	ghLogBuf_HWC_ERR = 0;
+#endif
 	ghLogBuf_HWC = 0;
 	ghLogBuf_FENCE = 0;
 	ghLogBuf_ftrace = 0;
@@ -522,7 +528,7 @@ static int ged_pdrv_probe(struct platform_device *pdev)
 #endif
 
 	gpufreq_ged_log = 0;
-#endif /* GED_BUFFER_LOG_DISABLE */
+#endif /* diagnostic buffers disabled */
 
 #ifdef CONFIG_MTK_GPU_OPP_STATS_SUPPORT
 	err = ged_dvfs_init_opp_cost();

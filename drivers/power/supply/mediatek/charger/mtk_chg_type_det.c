@@ -598,7 +598,7 @@ static int mt_usb_get_property(struct power_supply *psy,
 		val->intval = typec_cc_orientation;
 		break;
 	case POWER_SUPPLY_PROP_REAL_TYPE:
-		pr_err("dhx--hvdcp:%d\n", hvdcp_type_tmp);
+		pr_debug("dhx--hvdcp:%d\n", hvdcp_type_tmp);
 		if (hvdcp_type_tmp == HVDCP_3) {
 			val->intval = POWER_SUPPLY_TYPE_USB_HVDCP_3;
 			break;

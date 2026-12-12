@@ -446,6 +446,9 @@ static void disp_pwm_log(int level_1024, int log_type)
 	char buffer[LOGBUFFERSIZE] = "";
 	int print_log;
 
+	if (!READ_ONCE(pwm_dbg_en))
+		return;
+
 	do_gettimeofday(&pwm_time);
 
 	spin_lock(&g_pwm_log_lock);
@@ -590,7 +593,7 @@ int disp_pwm_set_backlight_cmdq(enum disp_pwm_id_t id,
 		if ((old_pwm == 0 || level_1024 == 0 || abs_diff > 64) &&
 			old_pwm != level_1024) {
 			/* Print information if backlight is changed */
-			PWM_NOTICE("(id = 0x%x, level_1024 = %d), old = %d",
+			PWM_DBG("(id = 0x%x, level_1024 = %d), old = %d",
 				id, level_1024, old_pwm);
 		}
 
@@ -1041,4 +1044,3 @@ void disp_pwm_test(const char *cmd, char *debug_output)
 	}
 #endif
 }
-

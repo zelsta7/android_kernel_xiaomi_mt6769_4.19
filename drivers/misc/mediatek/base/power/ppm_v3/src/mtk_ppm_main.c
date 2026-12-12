@@ -3,7 +3,6 @@
  * Copyright (c) 2020 MediaTek Inc.
  */
 
-#define DEBUG 1
 /* system includes */
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -598,9 +597,13 @@ static void ppm_main_log_print(unsigned int policy_mask,
 	unsigned int min_power_budget, unsigned int root_cluster, char *msg)
 {
 	bool filter_log;
-	ktime_t cur_time = ktime_get();
+	ktime_t cur_time;
 	unsigned long long delta1, delta2;
 
+	if (!(READ_ONCE(ppm_debug) & (ALL | MAIN)))
+		return;
+
+	cur_time = ktime_get();
 	delta1 = ktime_to_ms(ktime_sub(cur_time, prev_check_time));
 	delta2 = ktime_to_ms(ktime_sub(cur_time, prev_log_time));
 
@@ -704,26 +707,28 @@ int mt_ppm_main(void)
 		char buf[LOG_BUF_SIZE];
 		char *ptr = buf;
 
-		/* print debug message */
-		ptr += snprintf(ptr, LOG_BUF_SIZE, "(%*pbl)",
-			cpumask_pr_args(c_req->online_core));
-		for (i = 0; i < c_req->cluster_num; i++) {
-			ptr += snprintf(ptr, LOG_BUF_SIZE, "(%d)(%d)(%d)(%d) ",
-				c_req->cpu_limit[i].min_cpufreq_idx,
-				c_req->cpu_limit[i].max_cpufreq_idx,
-				c_req->cpu_limit[i].min_cpu_core,
-				c_req->cpu_limit[i].max_cpu_core
-			);
+		/* Only diagnostic text uses this buffer; the trace hook is a stub. */
+		buf[0] = '\0';
+		if (READ_ONCE(ppm_debug) & (ALL | MAIN)) {
+			ptr += scnprintf(ptr, buf + sizeof(buf) - ptr, "(%*pbl)",
+				cpumask_pr_args(c_req->online_core));
+			for (i = 0; i < c_req->cluster_num; i++) {
+				ptr += scnprintf(ptr, buf + sizeof(buf) - ptr,
+					"(%d)(%d)(%d)(%d) ",
+					c_req->cpu_limit[i].min_cpufreq_idx,
+					c_req->cpu_limit[i].max_cpufreq_idx,
+					c_req->cpu_limit[i].min_cpu_core,
+					c_req->cpu_limit[i].max_cpu_core);
 
-			if (c_req->cpu_limit[i].has_advise_freq
-				|| c_req->cpu_limit[i].has_advise_core)
-				ptr += snprintf(ptr, LOG_BUF_SIZE,
-					"[(%d)(%d)(%d)(%d)] ",
-					c_req->cpu_limit[i].has_advise_freq,
-					c_req->cpu_limit[i].advise_cpufreq_idx,
-					c_req->cpu_limit[i].has_advise_core,
-					c_req->cpu_limit[i].advise_cpu_core
-				);
+				if (c_req->cpu_limit[i].has_advise_freq
+					|| c_req->cpu_limit[i].has_advise_core)
+					ptr += scnprintf(ptr, buf + sizeof(buf) - ptr,
+						"[(%d)(%d)(%d)(%d)] ",
+						c_req->cpu_limit[i].has_advise_freq,
+						c_req->cpu_limit[i].advise_cpufreq_idx,
+						c_req->cpu_limit[i].has_advise_core,
+						c_req->cpu_limit[i].advise_cpu_core);
+			}
 		}
 
 #ifndef NO_MTK_TRACE
@@ -782,7 +787,7 @@ int mt_ppm_main(void)
 					log_print = true;
 					if (ppm_main_info.cluster_info[i].max_freq_req != NULL &&
 					ppm_main_info.cluster_info[i].min_freq_req != NULL) {
-						pr_info("ppm update cpufreq limit ,cluster %d, min freq %d ------max freq %d\n",
+						pr_debug("ppm update cpufreq limit ,cluster %d, min freq %d ------max freq %d\n",
 							i,
 	ppm_main_info.cluster_info[i].dvfs_tbl[c_req->cpu_limit[i].min_cpufreq_idx].frequency,
 	ppm_main_info.cluster_info[i].dvfs_tbl[c_req->cpu_limit[i].max_cpufreq_idx].frequency);
@@ -1230,4 +1235,3 @@ module_exit(ppm_main_exit);
 
 MODULE_DESCRIPTION("MediaTek PPM Driver v0.1");
 MODULE_LICENSE("GPL");
-

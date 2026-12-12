@@ -123,7 +123,7 @@ do {                   \
 #define MTKFB_LOG_DBG(fmt, arg...) \
 	do { \
 		if (!mtkfb_log_on) \
-			DISP_LOG_PRINT(ANDROID_LOG_WARN, "MTKFB", fmt, ##arg); \
+			DISP_LOG_PRINT(ANDROID_LOG_INFO, "MTKFB", fmt, ##arg); \
 	} while (0)
 
 #define MTKFB_FUNC()	\
@@ -134,7 +134,7 @@ do {                   \
 	} while (0)
 
 #define PRNERR(fmt, args...) \
-	DISP_LOG_PRINT(ANDROID_LOG_INFO, "MTKFB", fmt, ## args)
+	DISP_LOG_PRINT(ANDROID_LOG_WARN, "MTKFB", fmt, ## args)
 
 /* ------------------------------------------------------------------------- */
 /* local variables */
@@ -3364,4 +3364,3 @@ module_exit(mtkfb_cleanup);
 MODULE_DESCRIPTION("MEDIATEK framebuffer driver");
 MODULE_AUTHOR("Xuecheng Zhang <Xuecheng.Zhang@mediatek.com>");
 MODULE_LICENSE("GPL");
-

@@ -5,6 +5,7 @@
 
 #include <linux/kernel.h>
 #include <linux/math64.h>
+#include <linux/module.h>
 
 #include <mtk_idle.h>
 #include <mtk_idle_internal.h>
@@ -37,6 +38,10 @@ static unsigned long long idle_ratio_profile_duration;
 /* idle block information */
 static unsigned long long idle_cnt_dump_prev_time;
 static unsigned int idle_cnt_dump_criteria = 5000;          /* 5 sec */
+
+static bool idle_counter_log = IS_ENABLED(CONFIG_MTK_ENG_BUILD);
+module_param_named(counter_log, idle_counter_log, bool, 0644);
+MODULE_PARM_DESC(counter_log, "Print periodic SPM idle counters");
 
 /*External weak functions: implemented in mtk_cpufreq_api.c*/
 unsigned int __attribute__((weak))
@@ -104,6 +109,9 @@ void mtk_idle_dump_cnt_in_interval(void)
 	unsigned long long idle_cnt_dump_curr_time = 0;
 	unsigned long flags;
 	bool dump_log = false;
+
+	if (!READ_ONCE(idle_counter_log))
+		return;
 
 	idle_cnt_dump_curr_time = idle_get_current_time_ms();
 
@@ -275,4 +283,3 @@ void mtk_idle_latency_profile_result(struct MTK_IDLE_MODEL_CLERK *clerk)
 
 	printk_deferred("[name:spm&]Power/latency_profile %s\n", plog);
 }
-

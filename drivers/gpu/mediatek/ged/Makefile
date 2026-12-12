@@ -542,6 +542,9 @@ ifeq ($(CONFIG_MTK_ENABLE_GMO), y)
 ccflags-y += -DGED_LOG_SIZE_LIMITED
 ccflags-y += -DGED_BUFFER_LOG_DISABLE
 endif
+ifeq ($(CONFIG_MACH_MT6768),y)
+ccflags-y += -DGED_DIAGNOSTIC_LOG_DISABLE
+endif
 endif
 
 ifeq ($(VER),eng)

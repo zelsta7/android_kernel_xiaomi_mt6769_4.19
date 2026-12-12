@@ -566,8 +566,10 @@ int bq2589x_force_dpdm(struct bq2589x *bq)
 	ret = bq2589x_update_bits(bq, BQ2589X_REG_02,
 						BQ2589X_FORCE_DPDM_MASK, val);
 
-	pr_info("Force DPDM %s\n", !ret ?
-"successfully" : "failed");
+	if (ret)
+		pr_err("Force DPDM failed: %d\n", ret);
+	else
+		pr_debug("Force DPDM successfully\n");
 
 	return ret;
 
@@ -1409,8 +1411,11 @@ static int bq2589x_charging(struct charger_device *chg_dev, bool enable)
 	else
 		ret = bq2589x_disable_charger(bq);
 
-	pr_info("%s charger %s\n", enable ? "enable" : "disable",
-	       !ret ? "successfully" : "failed");
+	if (ret)
+		pr_err("%s charger failed: %d\n",
+			enable ? "enable" : "disable", ret);
+	else
+		pr_debug("%s charger successfully\n", enable ? "enable" : "disable");
 
 	ret = bq2589x_read_byte(bq, BQ2589X_REG_03, &val);
 
@@ -1425,7 +1430,7 @@ static int bq2589x_enable_hiz(struct charger_device *chg_dev, bool enable)
 {
 	struct bq2589x *bq = dev_get_drvdata(&chg_dev->dev);
 	int ret = 0;
-	pr_info("bq2589x_enable_hiz : %d\n", enable);
+	pr_debug("%s: %d\n", __func__, enable);
 
 	if(enable){
 		ret = bq2589x_enter_hiz_mode(bq);
@@ -1498,7 +1503,7 @@ static int bq2589x_set_ichg(struct charger_device *chg_dev, u32 curr)
 {
 	struct bq2589x *bq = dev_get_drvdata(&chg_dev->dev);
 
-	pr_info("charge curr = %d\n", curr);
+	pr_debug("charge curr = %d\n", curr);
 
 	return bq2589x_set_chargecurrent(bq, curr / 1000);
 }
@@ -1531,7 +1536,7 @@ static int bq2589x_set_vchg(struct charger_device *chg_dev, u32 volt)
 {
 	struct bq2589x *bq = dev_get_drvdata(&chg_dev->dev);
 
-	pr_info("charge volt = %d\n", volt);
+	pr_debug("charge volt = %d\n", volt);
 
 	return bq2589x_set_chargevolt(bq, volt / 1000);
 }
@@ -1557,7 +1562,7 @@ static int bq2589x_set_ivl(struct charger_device *chg_dev, u32 volt)
 {
 	struct bq2589x *bq = dev_get_drvdata(&chg_dev->dev);
 
-	pr_info("vindpm volt = %d\n", volt);
+	pr_debug("vindpm volt = %d\n", volt);
 
 	return bq2589x_set_input_volt_limit(bq, volt / 1000);
 
@@ -1569,7 +1574,7 @@ static int bq2589x_set_icl(struct charger_device *chg_dev, u32 curr)
 	if(curr == 0) {
 		curr = 2000000;
     }
-	pr_info("indpm curr = %d\n", curr);
+	pr_debug("indpm curr = %d\n", curr);
 
 	return bq2589x_set_input_current_limit(bq, curr / 1000);
 }
@@ -1615,8 +1620,10 @@ static int bq2589x_set_otg(struct charger_device *chg_dev, bool en)
 	else
 		ret = bq2589x_disable_otg(bq);
 
-	pr_info("%s OTG %s\n", en ? "enable" : "disable",
-	       !ret ? "successfully" : "failed");
+	if (ret)
+		pr_err("%s OTG failed: %d\n", en ? "enable" : "disable", ret);
+	else
+		pr_debug("%s OTG successfully\n", en ? "enable" : "disable");
 
 	return ret;
 }
@@ -1654,7 +1661,7 @@ static int bq2589x_set_boost_ilmt(struct charger_device *chg_dev, u32 curr)
 	struct bq2589x *bq = dev_get_drvdata(&chg_dev->dev);
 	int ret;
 
-	pr_info("otg curr = %d\n", curr);
+	pr_debug("otg curr = %d\n", curr);
 
 	ret = bq2589x_set_boost_current(bq, curr / 1000);
 
@@ -1668,7 +1675,7 @@ static int bq2589x_do_event(struct charger_device *chg_dev, u32 event,
 	if (chg_dev == NULL)
 		return -EINVAL;
 
-	pr_info("%s: event = %d\n", __func__, event);
+	pr_debug("%s: event = %d\n", __func__, event);
 	switch (event) {
 	case EVENT_EOC:
 		charger_dev_notify(chg_dev, CHARGER_DEV_NOTIFY_EOC);
