@@ -23,6 +23,8 @@ EARA_JOB_TOP = $(FPSGO_TOP)/eara_job
 VIDEOX_TOP += $(srctree)/drivers/misc/mediatek/video/$(MTK_PLATFORM)/videox
 
 obj-y += fpsgo_main.o
+obj-y += fpsgo_native.o
+obj-$(CONFIG_MTK_FPSGO_XGF_ROCK) += estimator/
 obj-y += base/
 obj-y += composer/
 obj-$(CONFIG_MTK_EARA_AI) += eara_job/
@@ -42,4 +44,3 @@ ccflags-y += \
         -I$(VIDEOX_TOP)/ \
         -I$(srctree)/drivers/gpu/drm/mediatek/ \
         -I$(MTK_TOP)/include/mt-plat/ \
-

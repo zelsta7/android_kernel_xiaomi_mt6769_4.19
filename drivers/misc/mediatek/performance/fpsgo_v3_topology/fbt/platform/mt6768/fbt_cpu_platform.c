@@ -5,6 +5,7 @@
 
 #include "eas_ctrl.h"
 #include "fbt_cpu_platform.h"
+#include "fpsgo_native.h"
 #include <fpsgo_common.h>
 #include <linux/pm_qos.h>
 #include <linux/cpumask.h>
@@ -69,7 +70,7 @@ void fbt_clear_boost_value(void)
 	fbt_boost_dram(0);
 }
 
-void fbt_set_per_task_min_cap(int pid, unsigned int base_blc)
+void fbt_set_per_task_min_cap(const void *owner, int pid, unsigned int base_blc)
 {
 	int ret = -1;
 	unsigned int base_blc_1024;
@@ -77,12 +78,10 @@ void fbt_set_per_task_min_cap(int pid, unsigned int base_blc)
 	if (!pid)
 		return;
 
-	base_blc_1024 = (base_blc << 10) / 100U;
-	base_blc_1024 = clamp(base_blc_1024, 1U, 1024U);
+	/* Zero withdraws the FPSGO vote; never round it to the first OPP. */
+	base_blc_1024 = (min(base_blc, 100U) << 10) / 100U;
 
-#ifdef CONFIG_UCLAMP_TASK
-	ret = set_task_util_min(pid, base_blc_1024);
-#endif
+	ret = fpsgo_update_task_min(owner, pid, base_blc_1024);
 	if (ret != 0) {
 		fpsgo_systrace_c_fbt(pid, 0, ret, "uclamp fail");
 		fpsgo_systrace_c_fbt(pid, 0, 0, "uclamp fail");
@@ -194,4 +193,3 @@ int fbt_get_l_min_bhropp(void)
 {
 	return 0;
 }
-

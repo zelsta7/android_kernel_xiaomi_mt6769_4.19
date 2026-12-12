@@ -50,6 +50,7 @@
 #include "cpu_ctrl.h"
 
 #include "fpsgo_base.h"
+#include "fpsgo_native.h"
 #include "fpsgo_sysfs.h"
 #include "fbt_usedext.h"
 #include "fbt_cpu.h"
@@ -687,10 +688,9 @@ static int fbt_is_cl_isolated(int cluster, bool include_offline)
 
 	if (include_offline) {
 		cpumask_complement(&count_mask, cpu_online_mask);
-		cpumask_or(&count_mask, &count_mask, cpu_isolated_mask);
 		cpumask_and(&count_mask, &count_mask, &mask);
-	} else
-		cpumask_and(&count_mask, &mask, cpu_isolated_mask);
+	}
+	/* Selene has CPU hotplug; its isolation entry points are unsupported. */
 
 	if (cpumask_weight(&count_mask) == cpumask_weight(&mask))
 		return 1;
@@ -729,10 +729,8 @@ static void fbt_set_idleprefer_locked(int enable)
 		return;
 
 	xgf_trace("fpsgo %s idelprefer", enable?"enable":"disable");
-#ifdef CONFIG_SCHED_TUNE
 	/* use eas_ctrl to control prefer idle */
 	update_prefer_idle_value(EAS_PREFER_IDLE_KIR_FPSGO, CGROUP_TA, enable);
-#endif
 	set_idleprefer = enable;
 }
 
@@ -863,14 +861,8 @@ static void fbt_filter_ppm_log_locked(int filter)
 
 static void fbt_free_bhr(void)
 {
-	struct cpu_ctrl_data  *pld;
+	struct cpu_ctrl_data pld[NR_CPUS];
 	int i;
-
-	pld = kcalloc(cluster_num, sizeof(struct cpu_ctrl_data), GFP_KERNEL);
-	if (!pld) {
-		FPSGO_LOGE("ERROR OOM %d\n", __LINE__);
-		return;
-	}
 
 	for (i = 0; i < cluster_num; i++) {
 		pld[i].max = -1;
@@ -881,8 +873,6 @@ static void fbt_free_bhr(void)
 
 	fbt_set_hard_limit_locked(FPSGO_HARD_NONE, pld);
 	fbt_set_ceiling(pld, 0, 0);
-
-	kfree(pld);
 }
 
 #define FPS_LEVEL 3
@@ -976,13 +966,14 @@ static void fbt_set_task_policy(struct fpsgo_loading *fl,
 	fpsgo_systrace_c_fbt_gm(fl->pid, 0, policy, "task_policy");
 }
 
-static void fbt_reset_task_setting(struct fpsgo_loading *fl, int reset_boost)
+static void fbt_reset_task_setting(struct render_info *thr,
+				   struct fpsgo_loading *fl, int reset_boost)
 {
 	if (!fl || !fl->pid)
 		return;
 
 	if (reset_boost)
-		fbt_set_per_task_min_cap(fl->pid, 0);
+		fbt_set_per_task_min_cap(thr, fl->pid, 0);
 
 	fbt_set_task_policy(fl, FPSGO_TPOLICY_NONE, FPSGO_PREFER_NONE, 0);
 }
@@ -1105,7 +1096,7 @@ static int fbt_get_dep_list(struct render_info *thr)
 
 		if (fl_new->pid == 0) {
 			if (i >= count && j < thr->dep_valid_size)
-				fbt_reset_task_setting(fl_old, 1);
+				fbt_reset_task_setting(thr, fl_old, 1);
 			__incr_alt(i, count, &incr_i, &incr_j);
 			continue;
 		}
@@ -1123,11 +1114,11 @@ static int fbt_get_dep_list(struct render_info *thr)
 			incr_i = incr_j = 1;
 		} else if (fl_new->pid > fl_old->pid) {
 			if (j < thr->dep_valid_size)
-				fbt_reset_task_setting(fl_old, 1);
+				fbt_reset_task_setting(thr, fl_old, 1);
 			__incr_alt(j, thr->dep_valid_size, &incr_j, &incr_i);
 		} else { /* new pid < old pid */
 			if (i >= count && j < thr->dep_valid_size)
-				fbt_reset_task_setting(fl_old, 1);
+				fbt_reset_task_setting(thr, fl_old, 1);
 			__incr_alt(i, count, &incr_i, &incr_j);
 		}
 	}
@@ -1162,11 +1153,13 @@ static void fbt_clear_min_cap(struct render_info *thr)
 {
 	int i;
 
-	if (!thr || !thr->dep_arr)
+	if (!thr)
 		return;
 
-	for (i = 0; i < thr->dep_valid_size; i++)
-		fbt_reset_task_setting(&thr->dep_arr[i], 1);
+	if (thr->dep_arr)
+		for (i = 0; i < thr->dep_valid_size; i++)
+			fbt_reset_task_setting(thr, &thr->dep_arr[i], 1);
+	fpsgo_release_task_votes(thr);
 }
 
 static int fbt_is_light_loading(int loading)
@@ -1275,7 +1268,7 @@ static void fbt_set_min_cap_locked(struct render_info *thr, int min_cap,
 		}
 
 		if (fbt_is_light_loading(fl->loading)) {
-			fbt_set_per_task_min_cap(fl->pid,
+			fbt_set_per_task_min_cap(thr, fl->pid,
 				(!loading_policy) ? 0
 				: min_cap * loading_policy / 100);
 			fbt_set_task_policy(fl, llf_task_policy,
@@ -1283,21 +1276,21 @@ static void fbt_set_min_cap_locked(struct render_info *thr, int min_cap,
 		} else if (heavy_pid && heavy_pid == fl->pid) {
 			fpsgo_systrace_c_fbt(thr->pid, thr->buffer_id,
 					heavy_pid, "heavy_pid");
-			fbt_set_per_task_min_cap(fl->pid, min_cap);
+			fbt_set_per_task_min_cap(thr, fl->pid, min_cap);
 			if (boost_affinity)
 				fbt_set_task_policy(fl, FPSGO_TPOLICY_AFFINITY,
 						FPSGO_PREFER_BIG, 1);
 		} else if (boost_affinity && thr->pid == fl->pid && max_cl_core_num > 1) {
-			fbt_set_per_task_min_cap(fl->pid, min_cap);
+			fbt_set_per_task_min_cap(thr, fl->pid, min_cap);
 			fbt_set_task_policy(fl, FPSGO_TPOLICY_AFFINITY,
 						FPSGO_PREFER_BIG, 1);
 		} else {
-			fbt_set_per_task_min_cap(fl->pid, min_cap);
+			fbt_set_per_task_min_cap(thr, fl->pid, min_cap);
 			if (boost_affinity && heavy_pid && heavy_pid != fl->pid)
 				fbt_set_task_policy(fl, FPSGO_TPOLICY_AFFINITY,
 						FPSGO_PREFER_L_M, 0);
 			else
-				fbt_reset_task_setting(fl, 0);
+				fbt_reset_task_setting(thr, fl, 0);
 		}
 
 		if (strlen(dep_str) == 0)
@@ -3755,25 +3748,24 @@ void fpsgo_base2fbt_item_del(struct fbt_thread_loading *obj,
 {
 	unsigned long flags;
 
-	if (!obj || !pblc)
-		return;
+	if (obj) {
+		spin_lock_irqsave(&loading_slock, flags);
+		list_del(&obj->entry);
+		spin_unlock_irqrestore(&loading_slock, flags);
+		kfree(obj->loading_cl);
+		kfree(obj);
+	}
 
-	spin_lock_irqsave(&loading_slock, flags);
-	list_del(&obj->entry);
-	spin_unlock_irqrestore(&loading_slock, flags);
-	kfree(obj->loading_cl);
-	obj->loading_cl = NULL;
-	kfree(obj);
-
-	mutex_lock(&blc_mlock);
-	fpsgo_systrace_c_fbt(pblc->pid, pblc->buffer_id, 0, "perf idx");
-	list_del(&pblc->entry);
-	kfree(pblc);
-	mutex_unlock(&blc_mlock);
+	if (pblc) {
+		mutex_lock(&blc_mlock);
+		fpsgo_systrace_c_fbt(pblc->pid, pblc->buffer_id, 0, "perf idx");
+		list_del(&pblc->entry);
+		kfree(pblc);
+		mutex_unlock(&blc_mlock);
+	}
 
 	mutex_lock(&fbt_mlock);
-	if (!boost_ta)
-		fbt_set_min_cap_locked(thr, 0, 0);
+	fbt_set_min_cap_locked(thr, 0, 0);
 	if (thr)
 		thr->boost_info.last_blc = 0;
 	mutex_unlock(&fbt_mlock);
@@ -3893,7 +3885,7 @@ void fpsgo_base2fbt_clear_llf_policy(struct render_info *thr, int orig_policy)
 		if (fl->prefer_type == FPSGO_PREFER_NONE)
 			continue;
 
-		fbt_reset_task_setting(fl, 0);
+		fbt_reset_task_setting(thr, fl, 0);
 	}
 }
 
@@ -4107,20 +4099,25 @@ CHECK:
 		limit_policy = FPSGO_LIMIT_NONE;
 }
 
-static void fbt_update_pwd_tbl(void)
+static int fbt_update_pwd_tbl(void)
 {
 	int cluster, opp;
 	unsigned int max_cap = 0, min_cap = UINT_MAX;
 	struct cpumask max_cluster_cpu, online_cpu;
 
 	for (cluster = 0; cluster < cluster_num ; cluster++) {
+		struct upower_tbl *table;
 		int cpu;
 
 		for_each_possible_cpu(cpu) {
 			if (arch_cpu_cluster_id(cpu) == cluster)
 				break;
 		}
-
+		if (cpu >= nr_cpu_ids)
+			return -ENODEV;
+		table = upower_get_core_tbl(cpu);
+		if (!table || table->row_num < NR_FREQ_CPU)
+			return -ENODEV;
 
 		for (opp = 0; opp < NR_FREQ_CPU; opp++) {
 			unsigned long long cap = 0ULL;
@@ -4128,9 +4125,14 @@ static void fbt_update_pwd_tbl(void)
 
 			cpu_dvfs[cluster].power[opp] =
 				mt_cpufreq_get_freq_by_idx(cluster, opp);
+			if (!cpu_dvfs[cluster].power[opp] ||
+			    (opp && cpu_dvfs[cluster].power[opp] >
+				    cpu_dvfs[cluster].power[opp - 1]))
+				return -EINVAL;
 
-			cap =
-			upower_get_core_tbl(cpu)->row[NR_FREQ_CPU - opp - 1].cap;
+			cap = table->row[NR_FREQ_CPU - opp - 1].cap;
+			if (!cap || cap > 1024)
+				return -EINVAL;
 
 			cap = (cap * 100) >> 10;
 			temp = (unsigned int)cap;
@@ -4162,8 +4164,9 @@ static void fbt_update_pwd_tbl(void)
 
 	if (!cpu_max_freq) {
 		FPSGO_LOGE("NULL power table\n");
-		cpu_max_freq = 1;
+		return -ENODEV;
 	}
+	return 0;
 }
 
 static void fbt_setting_exit(void)
@@ -5142,6 +5145,8 @@ void __exit fbt_cpu_exit(void)
 
 int __init fbt_cpu_init(void)
 {
+	int ret;
+
 	bhr = 5;
 	bhr_opp = 1;
 	bhr_opp_l = fbt_get_l_min_bhropp();
@@ -5219,6 +5224,8 @@ int __init fbt_cpu_init(void)
 	gcc_deq_bound_quota = DEFAULT_GCC_DEQ_BOUND_QUOTA;
 
 	cluster_num = arch_get_nr_clusters();
+	if (cluster_num <= 0 || cluster_num > NR_CPUS)
+		return -ENODEV;
 
 	base_opp =
 		kcalloc(cluster_num, sizeof(unsigned int), GFP_KERNEL);
@@ -5238,10 +5245,22 @@ int __init fbt_cpu_init(void)
 
 	limit_clus_ceil =
 		kcalloc(cluster_num, sizeof(struct fbt_syslimit), GFP_KERNEL);
+	if (!base_opp || !clus_obv || !clus_status || !cpu_dvfs ||
+	    !clus_max_cap || !limit_clus_ceil) {
+		ret = -ENOMEM;
+		goto free_tables;
+	}
 
+	ret = fbt_update_pwd_tbl();
+	if (ret)
+		goto free_tables;
+	ret = init_xgf();
+	if (ret)
+		goto free_tables;
+	ret = fpsgo_estimator_init();
+	if (ret)
+		goto free_tables;
 	fbt_init_sjerk();
-
-	fbt_update_pwd_tbl();
 
 	if (!fpsgo_sysfs_create_dir(NULL, "fbt", &fbt_kobj)) {
 		fpsgo_sysfs_create_file(fbt_kobj,
@@ -5279,10 +5298,18 @@ int __init fbt_cpu_init(void)
 	INIT_LIST_HEAD(&blc_list);
 
 	/* sub-module initialization */
-	init_xgf();
 	minitop_init();
 	thrm_aware_init(fbt_kobj);
 	fbt_reg_dram_request(1);
 
 	return 0;
+
+free_tables:
+	kfree(limit_clus_ceil);
+	kfree(clus_max_cap);
+	kfree(cpu_dvfs);
+	kfree(clus_status);
+	kfree(clus_obv);
+	kfree(base_opp);
+	return ret;
 }

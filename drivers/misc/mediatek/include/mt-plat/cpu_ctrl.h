@@ -36,8 +36,10 @@ struct cpu_ctrl_data {
 
 #ifdef CONFIG_MTK_CPU_FREQ
 #include <mtk_cpufreq_common_api.h>
+#ifndef CONFIG_MTK_FPSGO_V3
 unsigned int __attribute__ ((weak))  mt_cpufreq_get_freq_by_idx(
 	unsigned int cid, int idx) { return 0; }
+#endif
 #else
 #ifdef MTK_MT6739_MTK_CPU_FREQ
 extern unsigned int mt_cpufreq_get_freq_by_idx(int id, int idx);
@@ -53,4 +55,3 @@ extern int update_userlimit_cpu_core(int kicker, int num_cluster
 				, struct cpu_ctrl_data *core_limit);
 
 #endif /* _CPU_CTRL_H */
-

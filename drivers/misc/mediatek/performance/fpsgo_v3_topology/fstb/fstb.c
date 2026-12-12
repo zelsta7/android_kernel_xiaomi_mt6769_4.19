@@ -249,7 +249,9 @@ int fpsgo_ctrl2fstb_switch_fstb(int enable)
 
 	mtk_fstb_dprintk_always("%s %d\n", __func__, fstb_enable);
 	if (!fstb_enable) {
+#ifdef CONFIG_MTK_FPSGO_SYSLIMITER
 		syslimiter_update_dfrc_fps(-1);
+#endif
 		dram_ctl_update_dfrc_fps(dfps_ceiling);
 		hlist_for_each_entry_safe(iter, t,
 				&fstb_frame_infos, hlist) {
@@ -941,8 +943,10 @@ int fpsgo_fbt2fstb_update_cpu_frame_info(
 		pob_fpsgo_qtsk_update(POB_FPSGO_QTSK_CPUCAP_UPDATE, &pfqi);
 	}
 
+#ifdef CONFIG_MTK_PERFMGR_TOUCH_BOOST
 	if (Curr_cap)
 		notify_touch(3);
+#endif
 
 	if (mid && cpu_time_ns >= 0) {
 		fpsgo_fstb2eara_get_exec_time(tgid, mid,
@@ -2036,7 +2040,9 @@ static void fstb_fps_stats(struct work_struct *work)
 		}
 	}
 
+#ifdef CONFIG_MTK_FPSGO_SYSLIMITER
 	syslimiter_update_dfrc_fps(max_target_fps);
+#endif
 	fstb_cal_powerhal_fps();
 	dram_ctl_update_dfrc_fps(max_target_fps);
 

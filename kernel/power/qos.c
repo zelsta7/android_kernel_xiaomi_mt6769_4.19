@@ -1366,6 +1366,27 @@ s32 freq_qos_read_value(struct freq_constraints *qos,
 	return ret;
 }
 
+#ifdef CONFIG_MTK_FPSGO_V3
+/* Observe external caps without feeding FPSGO's own ceiling back into FBT. */
+s32 freq_qos_read_max_except(struct freq_constraints *qos,
+			    const struct freq_qos_request *exclude)
+{
+	struct plist_node *node;
+	unsigned long flags;
+	s32 value = FREQ_QOS_MAX_DEFAULT_VALUE;
+
+	if (!qos)
+		return value;
+	spin_lock_irqsave(&pm_qos_lock, flags);
+	plist_for_each(node, &qos->max_freq.list) {
+		if (!exclude || node != &exclude->pnode)
+			value = min(value, node->prio);
+	}
+	spin_unlock_irqrestore(&pm_qos_lock, flags);
+	return value;
+}
+#endif
+
 /**
  * freq_qos_apply - Add/modify/remove frequency QoS request.
  * @req: Constraint request to apply.

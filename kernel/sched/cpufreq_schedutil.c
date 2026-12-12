@@ -14,6 +14,7 @@
 #include "sched.h"
 
 #include <linux/sched/cpufreq.h>
+#include <linux/sched/fpsgo.h>
 #include <linux/kobject.h>
 #include <linux/sysfs.h>
 #include <trace/events/power.h>
@@ -32,6 +33,9 @@ struct sugov_policy {
 
 	struct sugov_tunables	*tunables;
 	struct list_head	tunables_hook;
+#ifdef CONFIG_MTK_FPSGO_V3
+	struct list_head	fpsgo_hook;
+#endif
 	struct sugov_ext	*ext;
 	unsigned int		ext_up_rate_limit_us;
 	unsigned int		ext_down_rate_limit_us;
@@ -80,6 +84,23 @@ struct sugov_cpu {
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
 
+#ifdef CONFIG_MTK_FPSGO_V3
+static LIST_HEAD(fpsgo_sugov_policies);
+static int fpsgo_up_rate_ns = -1;
+static int fpsgo_down_rate_ns = -1;
+void (*cpufreq_notifier_fp)(int cid, unsigned long freq);
+
+static void fpsgo_sugov_notify(int cluster, unsigned int freq)
+{
+	void (*notify)(int, unsigned long) = READ_ONCE(cpufreq_notifier_fp);
+
+	if (notify && freq)
+		notify(cluster, freq);
+}
+#else
+static inline void fpsgo_sugov_notify(int cluster, unsigned int freq) { }
+#endif
+
 /************************ Governor internals ***********************/
 
 static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
@@ -98,6 +119,14 @@ static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
 	sg_policy->down_rate_delay_ns =
 		(s64)(sg_policy->ext_down_set ? sg_policy->ext_down_rate_limit_us :
 		      sg_policy->tunables->down_rate_limit_us) * NSEC_PER_USEC;
+#ifdef CONFIG_MTK_FPSGO_V3
+	if (READ_ONCE(fpsgo_up_rate_ns) >= 0)
+		sg_policy->up_rate_delay_ns = min_t(s64,
+			sg_policy->up_rate_delay_ns, READ_ONCE(fpsgo_up_rate_ns));
+	if (READ_ONCE(fpsgo_down_rate_ns) >= 0)
+		sg_policy->down_rate_delay_ns = min_t(s64,
+			sg_policy->down_rate_delay_ns, READ_ONCE(fpsgo_down_rate_ns));
+#endif
 	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
 					 sg_policy->down_rate_delay_ns);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
@@ -208,6 +237,7 @@ static void sugov_fast_switch(struct sugov_policy *sg_policy, u64 time,
 		return;
 
 	policy->cur = next_freq;
+	fpsgo_sugov_notify(arch_cpu_cluster_id(policy->cpu), next_freq);
 
 	if (trace_cpu_frequency_enabled()) {
 		for_each_cpu(cpu, policy->cpus)
@@ -599,6 +629,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	if (sugov_update_next_freq(sg_policy, time, next_f)) {
 		mt_cpufreq_set_by_wfi_load_cluster(cid, next_f);
 		policy->cur = next_f;
+		fpsgo_sugov_notify(cid, next_f);
 	}
 #else
 	/*
@@ -665,8 +696,10 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 		/* Compare and submit the same resolved OPP. */
 		cid = arch_cpu_cluster_id(sg_policy->policy->cpu);
 		next_f = mt_cpufreq_find_close_freq(cid, next_f);
-		if (sugov_update_next_freq(sg_policy, time, next_f))
+		if (sugov_update_next_freq(sg_policy, time, next_f)) {
 			mt_cpufreq_set_by_wfi_load_cluster(cid, next_f);
+			fpsgo_sugov_notify(cid, next_f);
+		}
 #else
 		if (sg_policy->policy->fast_switch_enabled)
 			sugov_fast_switch(sg_policy, time, next_f);
@@ -730,6 +763,30 @@ static inline struct sugov_tunables *to_sugov_tunables(struct gov_attr_set *attr
 	return container_of(attr_set, struct sugov_tunables, attr_set);
 }
 
+#ifdef CONFIG_MTK_FPSGO_V3
+int sched_fpsgo_set_rate_limit(bool up, int nsec)
+{
+	struct sugov_policy *sg_policy;
+
+	if (nsec < -1)
+		return -EINVAL;
+
+	mutex_lock(&global_tunables_lock);
+	if (up)
+		WRITE_ONCE(fpsgo_up_rate_ns, nsec);
+	else
+		WRITE_ONCE(fpsgo_down_rate_ns, nsec);
+
+	list_for_each_entry(sg_policy, &fpsgo_sugov_policies, fpsgo_hook) {
+		mutex_lock(&sg_policy->tunables->attr_set.update_lock);
+		sugov_update_rate_limit_us(sg_policy);
+		mutex_unlock(&sg_policy->tunables->attr_set.update_lock);
+	}
+	mutex_unlock(&global_tunables_lock);
+	return 0;
+}
+#endif
+
 static ssize_t sugov_ext_up_rate_limit_us_show(struct kobject *kobj,
 		struct kobj_attribute *attr, char *buf)
 {
@@ -759,10 +816,8 @@ static ssize_t sugov_ext_up_rate_limit_us_store(struct kobject *kobj,
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	sg_policy->ext_up_rate_limit_us = rate_limit_us;
 	sg_policy->ext_up_set = true;
-	sg_policy->up_rate_delay_ns = (s64)rate_limit_us * NSEC_PER_USEC;
-	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
-					 sg_policy->down_rate_delay_ns);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+	sugov_update_rate_limit_us(sg_policy);
 
 	return count;
 }
@@ -796,10 +851,8 @@ static ssize_t sugov_ext_down_rate_limit_us_store(struct kobject *kobj,
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	sg_policy->ext_down_rate_limit_us = rate_limit_us;
 	sg_policy->ext_down_set = true;
-	sg_policy->down_rate_delay_ns = (s64)rate_limit_us * NSEC_PER_USEC;
-	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
-					 sg_policy->down_rate_delay_ns);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+	sugov_update_rate_limit_us(sg_policy);
 
 	return count;
 }
@@ -1115,6 +1168,9 @@ out:
 	if (ret)
 		pr_warn("policy%u: sugov_ext registration failed: %d\n",
 			policy->cpu, ret);
+#ifdef CONFIG_MTK_FPSGO_V3
+	list_add_tail(&sg_policy->fpsgo_hook, &fpsgo_sugov_policies);
+#endif
 	mutex_unlock(&global_tunables_lock);
 	return 0;
 
@@ -1147,6 +1203,9 @@ static void sugov_exit(struct cpufreq_policy *policy)
 
 	mutex_lock(&global_tunables_lock);
 
+#ifdef CONFIG_MTK_FPSGO_V3
+	list_del(&sg_policy->fpsgo_hook);
+#endif
 	count = gov_attr_set_put(&tunables->attr_set, &sg_policy->tunables_hook);
 	policy->governor_data = NULL;
 	if (!count)
