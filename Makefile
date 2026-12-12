@@ -717,6 +717,18 @@ ifdef CONFIG_CC_WERROR
 KBUILD_CFLAGS  += -Werror
 endif
 
+ifeq ($(CONFIG_MACH_MT6768),y)
+# Tune scheduling for the little cores without changing the required ISA.
+KBUILD_CFLAGS += $(call cc-option,-mtune=cortex-a55)
+ifeq ($(CONFIG_CC_IS_CLANG),y)
+KBUILD_CFLAGS += $(call cc-option,-mllvm -hot-cold-split=true)
+ifdef CONFIG_LTO_CLANG
+# ThinLTO runs the final optimization pipeline in the linker.
+KBUILD_LDFLAGS += --mllvm=-hot-cold-split=true
+endif
+endif
+endif
+
 # Tell gcc to never replace conditional load with a non-conditional one
 KBUILD_CFLAGS	+= $(call cc-option,--param=allow-store-data-races=0)
 KBUILD_CFLAGS	+= $(call cc-option,-fno-allow-store-data-races)
