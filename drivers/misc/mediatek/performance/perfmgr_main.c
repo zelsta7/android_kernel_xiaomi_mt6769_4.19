@@ -11,6 +11,9 @@
 #include "boost_ctrl.h"
 #include "mtk_perfmgr_internal.h"
 #include "topo_ctrl.h"
+#ifdef CONFIG_MTK_FPSGO_V3
+#include "io_ctrl.h"
+#endif
 
 #define API_READY 0
 
@@ -73,9 +76,17 @@ static int __init init_perfmgr(void)
 		return ret;
 
 	perfmgr_root = proc_mkdir("perfmgr", NULL);
+	if (!perfmgr_root)
+		return -ENOMEM;
 	pr_debug("MTK_TOUCH_BOOST function init_perfmgr_touch\n");
 
 	init_boostctrl(perfmgr_root);
+
+#ifdef CONFIG_MTK_FPSGO_V3
+	ret = init_perfctl(perfmgr_root);
+	if (ret)
+		return ret;
+#endif
 
 	return 0;
 }

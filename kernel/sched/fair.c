@@ -45,6 +45,18 @@ unsigned int normalized_sysctl_sched_latency		= 6000000ULL;
  */
 unsigned int sysctl_sched_sync_hint_enable = 1;
 
+#ifdef CONFIG_MTK_FPSGO_V3
+static int fpsgo_sync_hint = -1;
+
+int sched_fpsgo_set_sync_hint(int enable)
+{
+	if (enable < -1 || enable > 1)
+		return -EINVAL;
+	WRITE_ONCE(fpsgo_sync_hint, enable);
+	return 0;
+}
+#endif
+
 /*
  * Enable/disable using cstate knowledge in idle sibling selection
  */
@@ -127,6 +139,19 @@ unsigned int sysctl_sched_cfs_bandwidth_slice		= 5000UL;
  * (default: ~20%)
  */
 unsigned int capacity_margin				= 1280;
+
+#ifdef CONFIG_MTK_FPSGO_V3
+unsigned int get_capacity_margin(void)
+{
+	return READ_ONCE(capacity_margin);
+}
+
+void set_capacity_margin(unsigned int margin)
+{
+	if (margin >= 1024 && margin <= 2048)
+		WRITE_ONCE(capacity_margin, margin);
+}
+#endif
 
 static inline void update_load_add(struct load_weight *lw, unsigned long inc)
 {
@@ -7560,7 +7585,11 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	struct sched_domain *sd;
 	cpumask_t *candidates;
 
-	if (sysctl_sched_sync_hint_enable && sync) {
+	if (sysctl_sched_sync_hint_enable && sync
+#ifdef CONFIG_MTK_FPSGO_V3
+	    && READ_ONCE(fpsgo_sync_hint) != 0
+#endif
+	   ) {
 		cpu = smp_processor_id();
 		if (cpumask_test_cpu(cpu, &p->cpus_allowed))
 			return cpu;

@@ -411,6 +411,10 @@ void freq_constraints_init(struct freq_constraints *qos);
 
 s32 freq_qos_read_value(struct freq_constraints *qos,
 			enum freq_qos_req_type type);
+#ifdef CONFIG_MTK_FPSGO_V3
+s32 freq_qos_read_max_except(struct freq_constraints *qos,
+			    const struct freq_qos_request *exclude);
+#endif
 
 int freq_qos_add_request(struct freq_constraints *qos,
 			 struct freq_qos_request *req,

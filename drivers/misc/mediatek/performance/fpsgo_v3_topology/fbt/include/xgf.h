@@ -267,7 +267,7 @@ struct xgf_dep *xgf_get_dep(pid_t tid, struct xgf_render *render,
 void xgf_clean_deps_list(struct xgf_render *render, int pos);
 int xgf_hw_events_update(int rpid, struct xgf_render *render);
 
-void fpsgo_ctrl2xgf_switch_xgf(int val);
+int fpsgo_ctrl2xgf_switch_xgf(int val);
 void fpsgo_ctrl2xgf_nn_job_begin(unsigned int tid, unsigned long long mid);
 int fpsgo_ctrl2xgf_nn_job_end(unsigned int tid, unsigned long long mid);
 
@@ -361,6 +361,11 @@ extern int fstb_fps_num;
 extern int fstb_fps_choice[];
 
 int __init init_xgf(void);
+#ifdef CONFIG_MTK_FPSGO_XGF_ROCK
+int __init fpsgo_estimator_init(void);
+#else
+static inline int fpsgo_estimator_init(void) { return 0; }
+#endif
 
 extern int (*xgff_est_runtime_fp)(pid_t r_pid,
 		struct xgf_render *render,

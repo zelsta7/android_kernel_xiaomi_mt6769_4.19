@@ -10,6 +10,7 @@
 #include <mt-plat/fpsgo_common.h>
 #include "fpsgo_common.h"
 #include "fpsgo_base.h"
+#include "fpsgo_native.h"
 #include "fpsgo_sysfs.h"
 #include "fpsgo_usedext.h"
 #include "fbt_cpu.h"
@@ -242,6 +243,8 @@ static void fpsgo_notifier_wq_cb_qudeq(int qudeq,
 
 static void fpsgo_notifier_wq_cb_enable(int enable)
 {
+	int ret;
+
 	FPSGO_LOGI(
 	"[FPSGO_CB] enable %d, fpsgo_enable %d, force_onoff %d\n",
 	enable, fpsgo_enable, fpsgo_force_onoff);
@@ -258,9 +261,15 @@ static void fpsgo_notifier_wq_cb_enable(int enable)
 		return;
 	}
 
+	ret = fpsgo_ctrl2xgf_switch_xgf(enable);
+	if (ret) {
+		pr_err("FPSGO: estimator not ready, leaving controller disabled: %d\n",
+		       ret);
+		mutex_unlock(&notify_lock);
+		return;
+	}
 	fpsgo_ctrl2fbt_switch_fbt(enable);
 	fpsgo_ctrl2fstb_switch_fstb(enable);
-	fpsgo_ctrl2xgf_switch_xgf(enable);
 
 	fpsgo_enable = enable;
 
@@ -271,7 +280,9 @@ static void fpsgo_notifier_wq_cb_enable(int enable)
 			fpsgo_enable);
 	mutex_unlock(&notify_lock);
 
+#ifdef CONFIG_MTK_FPSGO_SYSLIMITER
 	syslimiter_update_fpsgo_state(enable);
+#endif
 }
 
 static void fpsgo_notifier_wq_cb(struct work_struct *psWork)
@@ -846,14 +857,22 @@ static void __exit fpsgo_exit(void)
 
 static int __init fpsgo_init(void)
 {
+	int ret;
+
 	FPSGO_LOGI("[FPSGO_CTRL] init\n");
+	ret = fpsgo_native_init();
+	if (ret)
+		return ret;
 	fpsgo_sysfs_init();
 
 	g_psNotifyWorkQueue =
 		alloc_ordered_workqueue("%s", WQ_MEM_RECLAIM | WQ_HIGHPRI, "fpsgo_notifier_wq");
 
-	if (g_psNotifyWorkQueue == NULL)
-		return -EFAULT;
+	if (g_psNotifyWorkQueue == NULL) {
+		fpsgo_sysfs_exit();
+		fpsgo_native_exit();
+		return -ENOMEM;
+	}
 
 	mutex_init(&notify_lock);
 
@@ -861,12 +880,15 @@ static int __init fpsgo_init(void)
 	gpu_boost_enable_perf = gpu_boost_enable_camera = -1;
 
 	init_fpsgo_common();
-	fbt_cpu_init();
+	ret = fbt_cpu_init();
+	if (ret)
+		goto fail_fbt;
 	mtk_fstb_init();
 	fpsgo_composer_init();
 	fpsgo_uboost_init();
 
-	fpsgo_switch_enable(1);
+	/* Development port: explicit activation follows estimator validation. */
+	fpsgo_switch_enable(0);
 
 #ifdef CONFIG_CPU_FREQ_GOV_SCHEDUTIL
 	cpufreq_notifier_fp = fpsgo_notify_cpufreq;
@@ -893,6 +915,13 @@ static int __init fpsgo_init(void)
 #endif
 
 	return 0;
+
+fail_fbt:
+	destroy_workqueue(g_psNotifyWorkQueue);
+	g_psNotifyWorkQueue = NULL;
+	fpsgo_sysfs_exit();
+	fpsgo_native_exit();
+	return ret;
 }
 
 module_init(fpsgo_init);

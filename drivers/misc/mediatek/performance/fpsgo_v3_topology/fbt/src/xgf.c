@@ -32,6 +32,7 @@
 static DEFINE_MUTEX(xgf_main_lock);
 static int xgf_enable;
 static int xgf_ko_ready;
+static int xgf_tracepoints_ready;
 static struct kobject *xgf_kobj;
 static unsigned long long last_check2recycle_ts;
 static atomic_t xgf_atomic_val_0 = ATOMIC_INIT(0);
@@ -1775,22 +1776,23 @@ int fpsgo_ctrl2xgf_nn_job_end(unsigned int tid, unsigned long long mid)
 	return hw_type;
 }
 
-static void xgf_enter_state_xchg(int enable)
+static int xgf_enter_state_xchg(int enable)
 {
 	int ret = 0;
 
 	if (enable != 0 && enable != 1) {
-		ret = -1;
+		ret = -EINVAL;
 		goto out;
 	}
 
-	WARN_ON(!xgf_stat_xchg_fp);
-
 	if (xgf_stat_xchg_fp)
 		ret = xgf_stat_xchg_fp(enable);
+	else
+		ret = -ENODEV;
 
 out:
 	xgf_trace("xgf k2ko xchg ret:%d enable:%d", ret, enable);
+	return ret;
 }
 
 void notify_xgf_ko_ready(void)
@@ -1806,19 +1808,33 @@ void notify_xgf_ko_ready(void)
 }
 EXPORT_SYMBOL(notify_xgf_ko_ready);
 
-void fpsgo_ctrl2xgf_switch_xgf(int val)
+int fpsgo_ctrl2xgf_switch_xgf(int val)
 {
+	int ret = 0;
+
+	if (val != 0 && val != 1)
+		return -EINVAL;
+
 	xgf_lock(__func__);
-	if (val != xgf_enable) {
-		xgf_enable = val;
-
-		xgf_reset_renders();
-
-		if (xgf_ko_is_ready())
-			xgf_enter_state_xchg(xgf_enable);
+	if (val == xgf_enable)
+		goto out;
+	if (val && (!xgf_ko_is_ready() || !READ_ONCE(xgf_est_runtime_fp))) {
+		ret = -ENODEV;
+		goto out;
 	}
 
+	if (xgf_ko_is_ready()) {
+		ret = xgf_enter_state_xchg(val);
+		if (ret < 0)
+			goto out;
+	}
+	xgf_reset_renders();
+	xgf_enable = val;
+	ret = 0;
+
+out:
 	xgf_unlock(__func__);
+	return ret;
 }
 
 void fpsgo_fstb2xgf_do_recycle(int fstb_active)
@@ -2690,265 +2706,62 @@ static void xgf_cleanup(void)
 			xgf_tracepoints[i].registered = false;
 		}
 	}
+	/* No probe may still access the shared event buffer after cleanup. */
+	tracepoint_synchronize_unregister();
 }
 
-static void __nocfi xgf_tracing_register(void)
+static int xgf_tracing_register(void)
 {
-	int ret;
+	int i, ret;
+
+	if (!xgf_tracepoints_ready || !xgf_event_data || !fstb_event_data ||
+	    xgf_max_events <= 0 || fstb_event_buffer_size <= 0)
+		return -ENODEV;
 
 	xgf_nr_cpus = xgf_num_possible_cpus();
 	xgf_atomic_set(xgf_event_index, 0);
 	atomic_set(&fstb_event_data_idx, 0);
 
-	/* xgf_irq_handler_entry_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[0].tp,
-						xgf_tracepoints[0].func,  NULL);
-
-	if (ret) {
-		pr_info("irq_handler_entry: Couldn't activate tracepoint probe to irq_handler_entry\n");
-		goto fail_reg_irq_handler_entry;
+	FOR_EACH_INTEREST(i) {
+		if (xgf_tracepoints[i].registered)
+			continue;
+		ret = xgf_tracepoint_probe_register(xgf_tracepoints[i].tp,
+					   xgf_tracepoints[i].func, NULL);
+		if (ret) {
+			pr_err("FPSGO: failed to register %s: %d\n",
+			       xgf_tracepoints[i].name, ret);
+			xgf_cleanup();
+			return ret;
+		}
+		xgf_tracepoints[i].registered = true;
 	}
-	xgf_tracepoints[0].registered = true;
 
-	/* xgf_irq_handler_exit_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[1].tp,
-						xgf_tracepoints[1].func,  NULL);
-
-	if (ret) {
-		pr_info("irq_handler_exit: Couldn't activate tracepoint probe to irq_handler_exit\n");
-		goto fail_reg_irq_handler_exit;
-	}
-	xgf_tracepoints[1].registered = true;
-
-	/* xgf_softirq_entry_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[2].tp,
-						xgf_tracepoints[2].func,  NULL);
-
-	if (ret) {
-		pr_info("softirq_entry: Couldn't activate tracepoint probe to softirq_entry\n");
-		goto fail_reg_softirq_entry;
-	}
-	xgf_tracepoints[2].registered = true;
-
-	/* xgf_softirq_exit_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[3].tp,
-						xgf_tracepoints[3].func,  NULL);
-
-	if (ret) {
-		pr_info("softirq_exit: Couldn't activate tracepoint probe to softirq_exit\n");
-		goto fail_reg_softirq_exit;
-	}
-	xgf_tracepoints[3].registered = true;
-
-	/* xgf_ipi_raise_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[4].tp,
-						xgf_tracepoints[4].func,  NULL);
-
-	if (ret) {
-		pr_info("ipi_raise: Couldn't activate tracepoint probe to ipi_raise\n");
-		goto fail_reg_ipi_raise;
-	}
-	xgf_tracepoints[4].registered = true;
-
-	/* xgf_ipi_entry_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[5].tp,
-						xgf_tracepoints[5].func,  NULL);
-
-	if (ret) {
-		pr_info("ipi_entry: Couldn't activate tracepoint probe to ipi_entry\n");
-		goto fail_reg_ipi_entry;
-	}
-	xgf_tracepoints[5].registered = true;
-
-	/* xgf_ipi_exit_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[6].tp,
-						xgf_tracepoints[6].func,  NULL);
-
-	if (ret) {
-		pr_info("ipi_exit: Couldn't activate tracepoint probe to ipi_exit\n");
-		goto fail_reg_ipi_exit;
-	}
-	xgf_tracepoints[6].registered = true;
-
-	/* xgf_sched_wakeup_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[7].tp,
-						xgf_tracepoints[7].func,  NULL);
-
-	if (ret) {
-		pr_info("wakeup trace: Couldn't activate tracepoint probe to kernel_sched_wakeup\n");
-		goto fail_reg_sched_wakeup;
-	}
-	xgf_tracepoints[7].registered = true;
-
-	/* xgf_sched_wakeup_new_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[8].tp,
-						xgf_tracepoints[8].func,  NULL);
-
-	if (ret) {
-		pr_info("wakeup trace: Couldn't activate tracepoint probe to kernel_sched_wakeup_new\n");
-		goto fail_reg_sched_wakeup_new;
-	}
-	xgf_tracepoints[8].registered = true;
-
-	/* xgf_sched_switch_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[9].tp,
-						xgf_tracepoints[9].func,  NULL);
-
-	if (ret) {
-		pr_info("sched trace: Couldn't activate tracepoint probe to kernel_sched_switch\n");
-		goto fail_reg_sched_switch;
-	}
-	xgf_tracepoints[9].registered = true;
-
-	/* xgf_sched_waking_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[10].tp,
-						xgf_tracepoints[10].func,  NULL);
-
-	if (ret) {
-		pr_info("sched trace: Couldn't activate tracepoint probe to kernel_sched_waking\n");
-		goto fail_reg_sched_waking;
-	}
-	xgf_tracepoints[10].registered = true;
-
-	/* xgf_hrtimer_expire_entry_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[11].tp,
-						xgf_tracepoints[11].func,  NULL);
-
-	if (ret) {
-		pr_info("hrtimer_entry trace: Couldn't activate tracepoint probe to kernel_hrtimer_expire_entry\n");
-		goto fail_reg_hrtimer_expire_entry;
-	}
-	xgf_tracepoints[11].registered = true;
-
-	/* xgf_hrtimer_expire_exit_tracer */
-	ret = xgf_tracepoint_probe_register(xgf_tracepoints[12].tp,
-						xgf_tracepoints[12].func,  NULL);
-
-	if (ret) {
-		pr_info("hrtimer_exit trace: Couldn't activate tracepoint probe to kernel_hrtimer_expire_exit\n");
-		goto fail_reg_hrtimer_expire_exit;
-	}
-	xgf_tracepoints[12].registered = true;
-
-	xgf_atomic_set(xgf_event_index, 0);
-	atomic_set(&fstb_event_data_idx, 0);
-	return; /* successful registered all */
-
-fail_reg_hrtimer_expire_exit:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[12].tp,
-					xgf_tracepoints[12].func,  NULL);
-fail_reg_hrtimer_expire_entry:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[11].tp,
-					xgf_tracepoints[11].func,  NULL);
-fail_reg_sched_waking:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[10].tp,
-					xgf_tracepoints[10].func,  NULL);
-fail_reg_sched_switch:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[9].tp,
-					xgf_tracepoints[9].func,  NULL);
-	xgf_tracepoints[9].registered = false;
-fail_reg_sched_wakeup_new:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[8].tp,
-					xgf_tracepoints[8].func,  NULL);
-	xgf_tracepoints[8].registered = false;
-fail_reg_sched_wakeup:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[7].tp,
-					xgf_tracepoints[7].func,  NULL);
-	xgf_tracepoints[7].registered = false;
-fail_reg_ipi_exit:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[6].tp,
-					xgf_tracepoints[6].func,  NULL);
-	xgf_tracepoints[6].registered = false;
-fail_reg_ipi_entry:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[5].tp,
-					xgf_tracepoints[5].func,  NULL);
-	xgf_tracepoints[5].registered = false;
-fail_reg_ipi_raise:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[4].tp,
-					xgf_tracepoints[4].func,  NULL);
-	xgf_tracepoints[4].registered = false;
-fail_reg_softirq_exit:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[3].tp,
-					xgf_tracepoints[3].func,  NULL);
-	xgf_tracepoints[3].registered = false;
-fail_reg_softirq_entry:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[2].tp,
-					xgf_tracepoints[2].func,  NULL);
-	xgf_tracepoints[2].registered = false;
-fail_reg_irq_handler_exit:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[1].tp,
-					xgf_tracepoints[1].func,  NULL);
-	xgf_tracepoints[1].registered = false;
-fail_reg_irq_handler_entry:
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[0].tp,
-					xgf_tracepoints[0].func,  NULL);
-	xgf_tracepoints[0].registered = false;
-
-	xgf_atomic_set(xgf_ko_enabled, 0);
-	xgf_atomic_set(xgf_event_index, 0);
-	atomic_set(&fstb_event_data_idx, 0);
+	return 0;
 }
 
-static void __nocfi xgf_tracing_unregister(void)
+static void xgf_tracing_unregister(void)
 {
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[0].tp,
-					xgf_tracepoints[0].func,  NULL);
-	xgf_tracepoints[0].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[1].tp,
-					xgf_tracepoints[1].func,  NULL);
-	xgf_tracepoints[1].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[2].tp,
-					xgf_tracepoints[2].func,  NULL);
-	xgf_tracepoints[2].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[3].tp,
-					xgf_tracepoints[3].func,  NULL);
-	xgf_tracepoints[3].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[4].tp,
-					xgf_tracepoints[4].func,  NULL);
-	xgf_tracepoints[4].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[5].tp,
-					xgf_tracepoints[5].func,  NULL);
-	xgf_tracepoints[5].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[6].tp,
-					xgf_tracepoints[6].func,  NULL);
-	xgf_tracepoints[6].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[7].tp,
-					xgf_tracepoints[7].func,  NULL);
-	xgf_tracepoints[7].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[8].tp,
-					xgf_tracepoints[8].func,  NULL);
-	xgf_tracepoints[8].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[9].tp,
-					xgf_tracepoints[9].func,  NULL);
-	xgf_tracepoints[9].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[10].tp,
-					xgf_tracepoints[10].func,  NULL);
-	xgf_tracepoints[10].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[11].tp,
-					xgf_tracepoints[11].func,  NULL);
-	xgf_tracepoints[11].registered = false;
-	xgf_tracepoint_probe_unregister(xgf_tracepoints[12].tp,
-					xgf_tracepoints[12].func,  NULL);
-	xgf_tracepoints[12].registered = false;
+	xgf_cleanup();
 	xgf_atomic_set(xgf_event_index, 0);
 	atomic_set(&fstb_event_data_idx, 0);
 }
 
 int xgf_stat_xchg(int xgf_enable)
 {
-	int ret = -1;
+	int ret;
 
 	if (xgf_enable) {
-		xgf_tracing_register();
-		ret = 1;
+		ret = xgf_tracing_register();
+		if (ret)
+			return ret;
 		xgf_atomic_set(xgf_ko_enabled, 1);
+		return 1;
 	} else {
-		xgf_tracing_unregister();
-		ret = 0;
 		xgf_atomic_set(xgf_ko_enabled, 0);
+		xgf_tracing_unregister();
 	}
 
-	return ret;
+	return 0;
 }
 
 int __init init_xgf_ko(void)
@@ -2961,8 +2774,7 @@ int __init init_xgf_ko(void)
 		if (xgf_tracepoints[i].tp == NULL) {
 			pr_debug("XGF KO Error, %s not found\n",
 					xgf_tracepoints[i].name);
-			xgf_cleanup();
-			return -1;
+			return -ENODEV;
 		}
 	}
 
@@ -2971,6 +2783,7 @@ int __init init_xgf_ko(void)
 	xgf_ko_enabled = xgf_atomic_val_assign(1);
 
 	xgf_stat_xchg_fp = xgf_stat_xchg;
+	xgf_tracepoints_ready = 1;
 
 	return 0;
 }
@@ -2979,7 +2792,10 @@ static KOBJ_ATTR_RO(deplist);
 
 int __init init_xgf(void)
 {
-	init_xgf_ko();
+	int ret = init_xgf_ko();
+
+	if (ret)
+		return ret;
 
 	if (!fpsgo_sysfs_create_dir(NULL, "xgf", &xgf_kobj)) {
 		fpsgo_sysfs_create_file(xgf_kobj, &kobj_attr_deplist);

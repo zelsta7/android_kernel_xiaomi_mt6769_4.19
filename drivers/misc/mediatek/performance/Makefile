@@ -15,6 +15,10 @@ subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/performance/perf_ioctl/ \
 		    -I$(srctree)/drivers/misc/mediatek/base/power/include/ \
 		    -I$(srctree)/drivers/misc/mediatek/include/
 
+ifeq ($(CONFIG_MTK_FPSGO_V3),y)
+subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat/
+endif
+
 ifeq ($(CONFIG_MACH_MT6739),y)
 subdir-ccflags-y += -DMTK_MT6739_MTK_CPU_FREQ
 endif
@@ -25,3 +29,6 @@ obj-y += base/
 #ifeq (,$(findstring mt8,$(CONFIG_MTK_PLATFORM)))
 obj-y += boost_ctrl/
 #endif
+
+obj-$(CONFIG_MTK_FPSGO_V3) += perf_ioctl/
+obj-$(CONFIG_MTK_FPSGO_V3) += fpsgo_v3_topology/

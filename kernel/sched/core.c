@@ -6,6 +6,10 @@
  *  Copyright (C) 1991-2002  Linus Torvalds
  */
 #include "sched.h"
+#include <linux/sched/fpsgo.h>
+#ifdef CONFIG_MTK_FPSGO_V3
+#include <linux/hashtable.h>
+#endif
 
 #include <linux/nospec.h>
 
@@ -859,6 +863,76 @@ static struct uclamp_se uclamp_default[UCLAMP_CNT];
  */
 DEFINE_STATIC_KEY_FALSE(sched_uclamp_used);
 
+#ifdef CONFIG_MTK_FPSGO_V3
+/* Keep task_struct's vendor ABI and userspace's requested clamps unchanged. */
+struct fpsgo_task_min {
+	struct hlist_node node;
+	struct rcu_head rcu;
+	struct task_struct *task;
+	unsigned int value;
+};
+
+static DEFINE_HASHTABLE(fpsgo_task_mins, 8);
+static DEFINE_MUTEX(fpsgo_task_min_lock);
+static DEFINE_STATIC_KEY_FALSE(fpsgo_task_min_used);
+static unsigned int fpsgo_task_min_count;
+
+struct fpsgo_group_vote {
+	const char *name;
+	struct cgroup_subsys_state __rcu *css;
+	unsigned int util_min;
+	bool prefer_idle;
+};
+
+static struct fpsgo_group_vote fpsgo_group_votes[] = {
+	{ .name = "" },
+	{ .name = "foreground" },
+	{ .name = "background" },
+	{ .name = "top-app" },
+	{ .name = "rt" },
+};
+static DEFINE_STATIC_KEY_FALSE(fpsgo_group_vote_used);
+
+static unsigned int fpsgo_group_value(struct task_group *group, bool idle)
+{
+	unsigned int i, value = 0;
+
+	if (!static_branch_unlikely(&fpsgo_group_vote_used))
+		return 0;
+	rcu_read_lock();
+	for (; group; group = group->parent)
+		for (i = 0; i < ARRAY_SIZE(fpsgo_group_votes); i++) {
+			struct fpsgo_group_vote *vote = &fpsgo_group_votes[i];
+
+			if (rcu_dereference(vote->css) == &group->css)
+				value = max(value, idle ?
+					(unsigned int)READ_ONCE(vote->prefer_idle) :
+					READ_ONCE(vote->util_min));
+		}
+	rcu_read_unlock();
+	return value;
+}
+
+static unsigned int fpsgo_task_min_value(struct task_struct *task)
+{
+	struct fpsgo_task_min *entry;
+	unsigned int value = 0;
+
+	if (!static_branch_unlikely(&fpsgo_task_min_used))
+		return 0;
+	rcu_read_lock();
+	hash_for_each_possible_rcu(fpsgo_task_mins, entry, node,
+				   (unsigned long)task) {
+		if (entry->task == task) {
+			value = READ_ONCE(entry->value);
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return value;
+}
+#endif
+
 /* Integer rounded range for each bucket */
 #define UCLAMP_BUCKET_DELTA DIV_ROUND_CLOSEST(SCHED_CAPACITY_SCALE, UCLAMP_BUCKETS)
 
@@ -945,6 +1019,22 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
 	struct uclamp_se uc_req = p->uclamp_req[clamp_id];
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 	unsigned int tg_min, tg_max, value;
+#endif
+
+#ifdef CONFIG_MTK_FPSGO_V3
+	if (clamp_id == UCLAMP_MIN) {
+		unsigned int vote = max(fpsgo_task_min_value(p),
+					 fpsgo_group_value(task_group(p), false));
+
+		if (vote) {
+			vote = min_t(unsigned int, vote,
+				     p->uclamp_req[UCLAMP_MAX].value);
+			uclamp_se_set(&uc_req, max_t(unsigned int, uc_req.value,
+						    vote), uc_req.user_defined);
+		}
+	}
+#endif
+#ifdef CONFIG_UCLAMP_TASK_GROUP
 
 	/*
 	 * Tasks in autogroups or root task group will be
@@ -1203,6 +1293,65 @@ uclamp_update_active(struct task_struct *p)
 	task_rq_unlock(rq, p, &rf);
 }
 
+#ifdef CONFIG_MTK_FPSGO_V3
+int sched_fpsgo_set_task_min(struct task_struct *p, unsigned int value)
+{
+	struct fpsgo_task_min *entry, *found = NULL;
+	struct rq_flags rf;
+	struct rq *rq;
+	int ret = 0;
+
+	if (!p || value > SCHED_CAPACITY_SCALE)
+		return -EINVAL;
+	/* The caller holds a task reference until it withdraws the last vote. */
+	mutex_lock(&fpsgo_task_min_lock);
+	hash_for_each_possible(fpsgo_task_mins, entry, node, (unsigned long)p)
+		if (entry->task == p) {
+			found = entry;
+			break;
+		}
+	if ((!found && !value) || (found && found->value == value))
+		goto out;
+	if (!found && value) {
+		found = kzalloc(sizeof(*found), GFP_KERNEL);
+		if (!found) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		found->task = p;
+		if (!fpsgo_task_min_count)
+			static_branch_enable(&fpsgo_task_min_used);
+	}
+	if (value)
+		static_branch_enable(&sched_uclamp_used);
+	/* Serialize both the vote and the runnable clamp with migration. */
+	rq = task_rq_lock(p, &rf);
+	update_rq_clock(rq);
+	if (value) {
+		WRITE_ONCE(found->value, value);
+		if (hlist_unhashed(&found->node)) {
+			hash_add_rcu(fpsgo_task_mins, &found->node, (unsigned long)p);
+			fpsgo_task_min_count++;
+		}
+	} else {
+		hash_del_rcu(&found->node);
+		fpsgo_task_min_count--;
+	}
+	uclamp_rq_reinc_id(rq, p, UCLAMP_MIN);
+	if (task_on_rq_queued(p))
+		cpufreq_update_util(rq, 0);
+	task_rq_unlock(rq, p, &rf);
+	if (!value) {
+		kfree_rcu(found, rcu);
+		if (!fpsgo_task_min_count)
+			static_branch_disable(&fpsgo_task_min_used);
+	}
+out:
+	mutex_unlock(&fpsgo_task_min_lock);
+	return ret;
+}
+#endif
+
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 static inline void
 uclamp_update_active_tasks(struct cgroup_subsys_state *css)
@@ -1420,7 +1569,11 @@ bool uclamp_latency_sensitive(struct task_struct *p)
 		return false;
 	tg = container_of(css, struct task_group, css);
 
+#ifdef CONFIG_MTK_FPSGO_V3
+	return tg->latency_sensitive || fpsgo_group_value(tg, true);
+#else
 	return tg->latency_sensitive;
+#endif
 #else
 	return false;
 #endif
@@ -7507,6 +7660,114 @@ static void cpu_util_update_eff(struct cgroup_subsys_state *css)
 		uclamp_update_active_tasks(css);
 	}
 }
+
+#ifdef CONFIG_MTK_FPSGO_V3
+static struct cgroup_subsys_state *fpsgo_find_group(const char *name)
+{
+	struct cgroup_subsys_state *css;
+	struct cgroup_subsys_state *found = NULL;
+
+	rcu_read_lock();
+	css_for_each_descendant_pre(css, &root_task_group.css) {
+		char group_name[32];
+		int len;
+
+		/* Match the actual Android group name, never cgroup creation order. */
+		if (!*name) {
+			if (css != &root_task_group.css)
+				continue;
+		} else {
+			if (css->parent != &root_task_group.css)
+				continue;
+			len = cgroup_name(css->cgroup, group_name, sizeof(group_name));
+			if (len < 0 || len >= sizeof(group_name) ||
+			    strcmp(group_name, name))
+				continue;
+		}
+		if (css_tryget_online(css))
+			found = css;
+		break;
+	}
+	rcu_read_unlock();
+	return found;
+}
+
+static void fpsgo_update_group_tasks(struct cgroup_subsys_state *root)
+{
+	struct cgroup_subsys_state *css;
+
+	if (!root)
+		return;
+	rcu_read_lock();
+	css_for_each_descendant_pre(css, root)
+		uclamp_update_active_tasks(css);
+	rcu_read_unlock();
+}
+
+static int sched_fpsgo_set_group(const char *name, unsigned int value, bool idle)
+{
+	struct cgroup_subsys_state *css = NULL, *old;
+	struct fpsgo_group_vote *vote = NULL;
+	unsigned int i, floor, active = 0;
+	bool prefer_idle;
+	int ret = 0;
+
+	if (!name || value > SCHED_CAPACITY_SCALE)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(fpsgo_group_votes); i++)
+		if (!strcmp(fpsgo_group_votes[i].name, name)) {
+			vote = &fpsgo_group_votes[i];
+			break;
+		}
+	if (!vote)
+		return -EINVAL;
+	if (!idle && value)
+		static_branch_enable(&sched_uclamp_used);
+	mutex_lock(&uclamp_mutex);
+	floor = idle ? vote->util_min : value;
+	prefer_idle = idle ? !!value : vote->prefer_idle;
+	if (floor || prefer_idle) {
+		css = fpsgo_find_group(name);
+		if (!css) {
+			if (value) {
+				ret = -ENOENT;
+				goto out;
+			}
+			/* A removed group must never keep a reference on withdrawal. */
+			floor = 0;
+			prefer_idle = false;
+		}
+		if (css)
+			static_branch_enable(&fpsgo_group_vote_used);
+	}
+	old = rcu_dereference_protected(vote->css, lockdep_is_held(&uclamp_mutex));
+	WRITE_ONCE(vote->util_min, floor);
+	WRITE_ONCE(vote->prefer_idle, prefer_idle);
+	rcu_assign_pointer(vote->css, css);
+	if (old != css)
+		fpsgo_update_group_tasks(old);
+	fpsgo_update_group_tasks(css);
+	if (old)
+		css_put(old);
+	for (i = 0; i < ARRAY_SIZE(fpsgo_group_votes); i++)
+		active += !!rcu_access_pointer(fpsgo_group_votes[i].css);
+	if (!active)
+		static_branch_disable(&fpsgo_group_vote_used);
+out:
+	mutex_unlock(&uclamp_mutex);
+	return ret;
+}
+
+int sched_fpsgo_set_group_min(const char *name, unsigned int value)
+{
+	return sched_fpsgo_set_group(name, value, false);
+}
+
+int sched_fpsgo_set_group_idle(const char *name, bool enable)
+{
+	return sched_fpsgo_set_group(name, enable, true);
+}
+#endif
 
 /*
  * Integer 10^N with a given N exponent by casting to integer the literal "1eN"

@@ -1,0 +1,22 @@
+config MTK_FPSGO_V3
+	bool "Earth FPSGO v3 for MT6768 (experimental)"
+	depends on MTK_PERFORMANCE_MODULE && MACH_MT6768
+	depends on CPU_FREQ && CPU_FREQ_GOV_SCHEDUTIL
+	depends on UCLAMP_TASK_GROUP && SMP && TRACING
+	default n
+	help
+	  Build the Earth FPSGO topology framework and its frame event ioctl.
+	  This development port starts disabled. A compatible XGF runtime
+	  estimator and validated native resource controls are required before
+	  enabling the controller. Existing release configurations leave it off.
+
+config MTK_FPSGO_XGF_ROCK
+	bool "Recompile the pinned Rock XGF estimator (experimental)"
+	depends on MTK_FPSGO_V3 && ARM64 && CFI_CLANG && SHADOW_CALL_STACK
+	depends on LTO_CLANG
+	default n
+	help
+	  Recompile the separately supplied Rock strict-CFI LLVM bitcode with
+	  target SCS instrumentation and native allocation helpers. Requires
+	  FPSGO_ROCK_ESTIMATOR to name the pinned input; see fpsgo-port.rst.
+	  The frame controller still starts disabled.
