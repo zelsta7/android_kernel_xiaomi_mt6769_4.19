@@ -19,7 +19,9 @@ extern int mt65xx_leds_brightness_set(enum mt65xx_led_type type,
 		enum led_brightness level);
 #ifdef CONFIG_MTK_LEDS
 extern int backlight_brightness_set(int level);
+extern int mt65xx_leds_restore_brightness(void);
 #else
 #define backlight_brightness_set(level) do { } while (0)
+static inline int mt65xx_leds_restore_brightness(void) { return 0; }
 #endif
 extern int disp_bls_set_max_backlight(unsigned int level);

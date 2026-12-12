@@ -196,7 +196,7 @@ static int mt65xx_led_set_cust(struct cust_mt65xx_led *cust, int level)
 	return -1;
 }
 
-static void mt65xx_led_set(struct led_classdev *led_cdev,
+static int mt65xx_led_set(struct led_classdev *led_cdev,
 			   enum led_brightness level)
 {
 	struct mt65xx_led_data *led_data =
@@ -268,6 +268,7 @@ static void mt65xx_led_set(struct led_classdev *led_cdev,
 		}
 	}
 #endif
+	return 0;
 }
 
 static int mt65xx_blink_set(struct led_classdev *led_cdev,
@@ -395,6 +396,36 @@ int backlight_brightness_set(int level)
 
 }
 EXPORT_SYMBOL(backlight_brightness_set);
+
+/*
+ * Re-apply the last LCD brightness to the backlight hardware.
+ *
+ * With CONFIG_MTK_AAL_SUPPORT disabled no AAL service writes the backlight
+ * on resume, and the external backlight controller (LM3697/KTD3137) may have
+ * been switched off during suspend. Called from the display resume path.
+ */
+int mt65xx_leds_restore_brightness(void)
+{
+	struct mt65xx_led_data *led_data = g_leds_data[MT65XX_LED_TYPE_LCD];
+
+	if (!led_data)
+		return -EINVAL;
+
+	if (led_data->level <= 0)
+		return 0;
+
+	pr_debug("[LED] restore lcd-backlight level %d\n", led_data->level);
+
+	/*
+	 * Go through the normal set path so the level mapping and the
+	 * platform specific (PWM/I2C) handling stay identical to a real
+	 * brightness update. lcd-backlight is exempt from the "same level"
+	 * shortcut, so this really reaches the controller again.
+	 */
+	return mt65xx_led_set(&led_data->cdev, led_data->level);
+}
+EXPORT_SYMBOL(mt65xx_leds_restore_brightness);
+
 #ifdef CONFIG_BACKLIGHT_SUPPORT_LP8557
 static int led_i2c_probe(struct i2c_client *client,
 		const struct i2c_device_id *id);
@@ -477,7 +508,14 @@ static int mt65xx_leds_probe(struct platform_device *pdev)
 		g_leds_data[i]->cdev.name = cust_led_list[i].name;
 		g_leds_data[i]->cust.config_data = cust_led_list[i].config_data;
 
-		g_leds_data[i]->cdev.brightness_set = mt65xx_led_set;
+		/*
+		 * mt65xx_led_set() ends up doing I2C transfers (LM3697/KTD3137)
+		 * and, for CUST_LCM panels, takes display locks. Those can
+		 * sleep, so register it as the blocking callback. The LED core
+		 * will then run it from its workqueue instead of calling it
+		 * from an atomic context.
+		 */
+		g_leds_data[i]->cdev.brightness_set_blocking = mt65xx_led_set;
 		g_leds_data[i]->cdev.blink_set = mt65xx_blink_set;
 
 		INIT_WORK(&g_leds_data[i]->work, mt_mt65xx_led_work);

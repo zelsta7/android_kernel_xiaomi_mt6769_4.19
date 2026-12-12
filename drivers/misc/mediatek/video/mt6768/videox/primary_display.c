@@ -8369,16 +8369,33 @@ int primary_display_setbacklight(unsigned int level)
 	bool aal_is_support = disp_aal_is_support();
 
 	if (aal_is_support == false) {
-		_primary_path_switch_dst_lock();
-		_primary_path_lock(__func__);
+		/*
+		 * This runs from the LED workqueue. If the display path is
+		 * stuck (CMDQ/DSI event never completes) a blocking lock here
+		 * would wedge the backlight worker and the suspend path with
+		 * it. Use trylock so a broken display path can never hold the
+		 * backlight hostage; the real (external) backlight is restored
+		 * by mt65xx_leds_restore_brightness() on resume.
+		 */
+		if (!mutex_trylock(&(pgc->switch_dst_lock))) {
+			DISPWARN("display path busy, skip BL %u\n", level);
+			return 0;
+		}
+		if (!mutex_trylock(&(pgc->lock))) {
+			mutex_unlock(&(pgc->switch_dst_lock));
+			DISPWARN("display path busy, skip BL %u\n", level);
+			return 0;
+		}
+		pgc->mutex_locker = (char *)__func__;
 	}
 
 	primary_display_setbacklight_nolock(level);
 
 
 	if (aal_is_support == false) {
-		_primary_path_unlock(__func__);
-		_primary_path_switch_dst_unlock();
+		pgc->mutex_locker = NULL;
+		mutex_unlock(&(pgc->lock));
+		mutex_unlock(&(pgc->switch_dst_lock));
 	}
 
 	return 0;

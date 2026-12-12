@@ -395,9 +395,15 @@ static int disp_aal_init(enum DISP_MODULE_ENUM module, int width, int height,
 		DISP_REG_MASK(cmdq, DISP_AAL_CFG + aal_get_offset(module),
 		    0x3 << 1, (0x3 << 1) | 0x1);
 	} else {
-		/* Disable AAL histogram, engine */
+		/*
+		 * AAL is disabled or forced to bypass. Put the block in relay
+		 * mode instead of just turning the engine off: with engine off
+		 * and relay off the module is left in a state where pixels can
+		 * be dropped/stalled, which shows up as a black screen or a
+		 * CMDQ timeout under load.
+		 */
 		DISP_REG_MASK(cmdq, DISP_AAL_CFG + aal_get_offset(module),
-		    0x0 << 1, (0x3 << 1) | 0x1);
+		    0x1, (0x3 << 1) | 0x1);
 	}
 
 #if defined(CONFIG_MACH_MT6757) || defined(CONFIG_MACH_KIBOPLUS)
@@ -1730,7 +1736,16 @@ int disp_aal_set_param(struct DISP_AAL_PARAM __user *param,
 	AAL_DBG("(latency = %d): ret = %d",
 		g_aal_param.refreshLatency, ret);
 
-	backlight_brightness_set(backlight_value);
+	/*
+	 * When AAL is compiled out, mt_mt65xx_led_set() drives the external
+	 * backlight (LM3697/KTD3137) directly and never calls
+	 * disp_aal_notify_backlight_changed(), so g_aal_hist/backlight is
+	 * stale. A still-running AAL service can then push FinalBacklight=0
+	 * here and switch the panel backlight off. Only let AAL own the
+	 * backlight while it is actually supported.
+	 */
+	if (disp_aal_is_support())
+		backlight_brightness_set(backlight_value);
 
 	disp_aal_flip_sram(cmdq, __func__);
 	disp_aal_trigger_refresh(g_aal_param.refreshLatency);
