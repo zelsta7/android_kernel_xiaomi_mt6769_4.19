@@ -1712,13 +1712,6 @@ static void __mt_gpufreq_set(unsigned int idx_old, unsigned int idx_new,
 			volt_old, volt_new,
 			vsram_volt_old, vsram_volt_new);
 
-	ged_log_buf_print2(gpufreq_ged_log, GED_LOG_ATTR_TIME,
-	"begin idx: %d ---> %d, freq: %d ---> %d, volt: %d ---> %d, vsram_volt: %d ---> %d\n",
-		idx_old, idx_new,
-		freq_old, freq_new,
-		volt_old, volt_new,
-		vsram_volt_old, vsram_volt_new);
-
 	if (freq_new == freq_old) {
 		__mt_gpufreq_volt_switch(
 			volt_old,
@@ -1751,15 +1744,6 @@ static void __mt_gpufreq_set(unsigned int idx_old, unsigned int idx_new,
 			tmp_vsram_volt,
 			g_opp_table[sb_idx].gpufreq_vsram);
 
-			ged_log_buf_print2(gpufreq_ged_log, GED_LOG_ATTR_TIME,
-			"volt_switch idx: %d ---> %d, volt: %d ---> %d, vsram_volt: %d ---> %d\n",
-				tmp_idx,
-				sb_idx,
-				tmp_volt,
-				g_opp_table[sb_idx].gpufreq_volt,
-				tmp_vsram_volt,
-				g_opp_table[sb_idx].gpufreq_vsram);
-
 			tmp_idx = sb_idx;
 			tmp_volt = g_opp_table[sb_idx].gpufreq_volt;
 			tmp_vsram_volt = g_opp_table[sb_idx].gpufreq_vsram;
@@ -1785,15 +1769,6 @@ static void __mt_gpufreq_set(unsigned int idx_old, unsigned int idx_new,
 			tmp_vsram_volt,
 			g_opp_table[sb_idx].gpufreq_vsram);
 
-			ged_log_buf_print2(gpufreq_ged_log, GED_LOG_ATTR_TIME,
-			"volt_switch idx: %d ---> %d, volt: %d ---> %d, vsram_volt: %d ---> %d\n",
-				tmp_idx,
-				sb_idx,
-				tmp_volt,
-				g_opp_table[sb_idx].gpufreq_volt,
-				tmp_vsram_volt,
-				g_opp_table[sb_idx].gpufreq_vsram);
-
 			tmp_idx = sb_idx;
 			tmp_volt = g_opp_table[sb_idx].gpufreq_volt;
 			tmp_vsram_volt = g_opp_table[sb_idx].gpufreq_vsram;
@@ -1812,15 +1787,6 @@ static void __mt_gpufreq_set(unsigned int idx_old, unsigned int idx_new,
 			volt_old, volt_new, __mt_gpufreq_get_cur_volt(),
 			vsram_volt_old, vsram_volt_new,
 			__mt_gpufreq_get_cur_vsram_volt());
-
-	ged_log_buf_print2(gpufreq_ged_log, GED_LOG_ATTR_TIME,
-	"done idx: %d ---> %d, freq: %d ---> %d(%d) (GPUPLL_CON1 = 0x%x), volt: %d ---> %d(%d), vsram_volt: %d ---> %d(%d)\n\n",
-		idx_old, idx_new,
-		freq_old, freq_new,
-		mt_get_ckgen_freq(5), DRV_Reg32(GPUPLL_CON1),
-		volt_old, volt_new, __mt_gpufreq_get_cur_volt(),
-		vsram_volt_old, vsram_volt_new,
-		__mt_gpufreq_get_cur_vsram_volt());
 
 	__mt_gpufreq_kick_pbm(1);
 }
