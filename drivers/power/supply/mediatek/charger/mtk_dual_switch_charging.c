@@ -512,12 +512,16 @@ done:
 	}
 
 	ret = charger_dev_get_min_charging_current(info->chg1_dev, &ichg1_min);
-	if (ret < 0)
+	if (ret == -ENOTSUPP)
 		chr_debug("charger_dev_get_min_charging_current not support.");
+	else if (ret < 0)
+		chr_err("charger_dev_get_min_charging_current failed: %d\n", ret);
 
 	ret = charger_dev_get_min_input_current(info->chg1_dev, &aicr1_min);
-	if (ret < 0)
+	if (ret == -ENOTSUPP)
 		chr_debug("charger_dev_get_min_input_current not support.");
+	else if (ret < 0)
+		chr_err("charger_dev_get_min_input_current failed: %d\n", ret);
 
 	/*
 	 * If thermal current limit is larger than charging IC's minimum
