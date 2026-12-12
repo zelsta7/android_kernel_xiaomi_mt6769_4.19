@@ -31,6 +31,9 @@ static struct regulator *vcore_reg_id;
 static struct helio_dvfsrc *dvfsrc;
 static DEFINE_MUTEX(sw_req1_mutex);
 static DEFINE_SPINLOCK(force_req_lock);
+static DEFINE_SPINLOCK(sw_bw_lock);
+static int last_sw_bw[5];
+static unsigned long sw_bw_valid;
 
 #define DVFSRC_REG(offset) (dvfsrc->regs + offset)
 #define DVFSRC_SRAM_REG(offset) (dvfsrc->sram_regs + offset)
@@ -133,25 +136,51 @@ static void dvfsrc_release_force(void)
 
 static void dvfsrc_set_sw_bw(int type, int data)
 {
+	unsigned long flags;
+	u32 offset;
+	int index, bw = data / 100;
+
 	switch (type) {
 	case MTK_PM_QOS_MEMORY_BANDWIDTH_TEST:
-		dvfsrc_write(DVFSRC_SW_BW_0, data / 100);
+		index = 0;
+		offset = DVFSRC_SW_BW_0;
 		break;
 	case MTK_PM_QOS_CPU_MEMORY_BANDWIDTH:
-		dvfsrc_write(DVFSRC_SW_BW_1, data / 100);
+		index = 1;
+		offset = DVFSRC_SW_BW_1;
 		break;
 	case MTK_PM_QOS_GPU_MEMORY_BANDWIDTH:
-		dvfsrc_write(DVFSRC_SW_BW_2, data / 100);
+		index = 2;
+		offset = DVFSRC_SW_BW_2;
 		break;
 	case MTK_PM_QOS_MM_MEMORY_BANDWIDTH:
-		dvfsrc_write(DVFSRC_SW_BW_3, data / 100);
+		index = 3;
+		offset = DVFSRC_SW_BW_3;
 		break;
 	case MTK_PM_QOS_OTHER_MEMORY_BANDWIDTH:
-		dvfsrc_write(DVFSRC_SW_BW_4, data / 100);
+		index = 4;
+		offset = DVFSRC_SW_BW_4;
 		break;
 	default:
-		break;
+		return;
 	}
+
+	spin_lock_irqsave(&sw_bw_lock, flags);
+	if (!(sw_bw_valid & BIT(index)) || last_sw_bw[index] != bw) {
+		dvfsrc_write(offset, bw);
+		last_sw_bw[index] = bw;
+		sw_bw_valid |= BIT(index);
+	}
+	spin_unlock_irqrestore(&sw_bw_lock, flags);
+}
+
+static void dvfsrc_invalidate_sw_bw(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&sw_bw_lock, flags);
+	sw_bw_valid = 0;
+	spin_unlock_irqrestore(&sw_bw_lock, flags);
 }
 
 
@@ -378,6 +407,8 @@ static void dvfsrc_restore(void)
 {
 	int i;
 
+	/* Hardware may have lost the values remembered before disable/reset. */
+	dvfsrc_invalidate_sw_bw();
 	for (i = MTK_PM_QOS_MEMORY_BANDWIDTH; i < MTK_PM_QOS_NUM_CLASSES; i++)
 		commit_data(i, mtk_pm_qos_request(i), 0);
 }
@@ -812,6 +843,7 @@ static int helio_dvfsrc_probe(struct platform_device *pdev)
 		dvfsrc->dvfsrc_flag = 0;
 	pr_info("dvfsrc_flag = %d\n", dvfsrc->dvfsrc_flag);
 
+	dvfsrc_invalidate_sw_bw();
 	helio_dvfsrc_platform_init(dvfsrc);
 
 	pr_info("%s: init done\n", __func__);
@@ -852,6 +884,7 @@ static __maybe_unused int helio_dvfsrc_resume(struct device *dev)
 {
 	int ret = 0;
 
+	dvfsrc_invalidate_sw_bw();
 	if (dvfsrc->resume) {
 		ret = dvfsrc->resume(dvfsrc);
 		if (ret) {
