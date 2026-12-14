@@ -615,6 +615,7 @@ void fgauge_get_profile_id(void)
 		bm_err("[%s] find battery node success \n", __func__);
 
 	battery_dev = of_find_device_by_node(batterty_node);
+	of_node_put(batterty_node);
 	if (!battery_dev) {
 		bm_err("[%s] of_find_device_by_node fail\n", __func__);
 		return;
@@ -622,6 +623,7 @@ void fgauge_get_profile_id(void)
 		bm_err("[%s] find battery dev success \n", __func__);
 
 	channel = iio_channel_get(&(battery_dev->dev), "batteryID-channel");
+	put_device(&battery_dev->dev);
 	if (IS_ERR(channel)) {
 		ret = PTR_ERR(channel);
 		bm_err("[%s] iio channel not found %d\n",
@@ -630,19 +632,16 @@ void fgauge_get_profile_id(void)
 	} else
 		bm_err("[%s] get channel success\n", __func__);
 
-	if (channel)
-		ret = iio_read_channel_processed(channel, &auxadc_voltage);
-	else{
-		bm_err("[%s] no channel to processed \n", __func__);
-	}
-
+	ret = iio_read_channel_processed(channel, &auxadc_voltage);
+	iio_channel_release(channel);
 	if (ret <= 0) {
 		bm_err("[%s] iio_read_channel_processed failed\n", __func__);
 		return;
 	}
 
 	bm_err("[%s]auxadc_voltage is %d\n", __func__, auxadc_voltage);
-	id_volt = (auxadc_voltage * 1500 / 4096) * 1000;
+	/* The AUXADC provider already converts raw counts to millivolts. */
+	id_volt = auxadc_voltage * 1000;
 	pr_err("[%s]battery_id_voltage is %d\n", __func__, id_volt);
 
 	my_battery_id_voltage = id_volt;
