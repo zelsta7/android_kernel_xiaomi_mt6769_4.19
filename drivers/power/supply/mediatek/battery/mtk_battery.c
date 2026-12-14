@@ -703,7 +703,13 @@ static int battery_get_property(struct power_supply *psy,
 		val->intval = qmax;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+#ifdef CONFIG_TARGET_PRODUCT_SELENE
+		/* Follow the installed pack instead of the generic 5020 mAh. */
+		val->intval = gm.ui_soc *
+			((gm.battery_id == 0 || gm.battery_id == 1) ? 50000 : 60000);
+#else
 		val->intval = gm.ui_soc * 5020 * 1000 / 100;
+#endif
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		val->intval = data->BAT_batt_vol * 1000;
