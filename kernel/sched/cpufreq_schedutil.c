@@ -606,10 +606,6 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned long util = 0, max = 1;
 	unsigned int j;
-	unsigned int next_f;
-#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
-	int cid;
-#endif
 
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
@@ -625,14 +621,7 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 		}
 	}
 
-	next_f = get_next_freq(sg_policy, util, max);
-
-#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
-	cid = arch_cpu_cluster_id(policy->cpu);
-	next_f = mt_cpufreq_find_close_freq(cid, next_f);
-#endif
-
-	return next_f;
+	return get_next_freq(sg_policy, util, max);
 }
 
 static void
@@ -641,7 +630,9 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	unsigned int next_f;
+#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
 	int cid;
+#endif
 
 	raw_spin_lock(&sg_policy->update_lock);
 
@@ -650,16 +641,15 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 
 	ignore_dl_rate_limit(sg_cpu, sg_policy);
 
-	cid = arch_cpu_cluster_id(sg_policy->policy->cpu);
-
 	if (sugov_should_update_freq(sg_policy, time)) {
 		next_f = sugov_next_freq_shared(sg_cpu, time);
 
 #ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
-		if (sugov_update_next_freq(sg_policy, time, next_f)) {
-			next_f = mt_cpufreq_find_close_freq(cid, next_f);
+		/* Compare and submit the same resolved OPP. */
+		cid = arch_cpu_cluster_id(sg_policy->policy->cpu);
+		next_f = mt_cpufreq_find_close_freq(cid, next_f);
+		if (sugov_update_next_freq(sg_policy, time, next_f))
 			mt_cpufreq_set_by_wfi_load_cluster(cid, next_f);
-		}
 #else
 		if (sg_policy->policy->fast_switch_enabled)
 			sugov_fast_switch(sg_policy, time, next_f);
