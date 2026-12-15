@@ -119,20 +119,27 @@ int _search_available_freq_idx(struct mt_cpu_dvfs *p, unsigned int target_khz,
 				      unsigned int relation)
 {
 	int new_opp_idx = -1;
-	int i;
+	int lo = 0, hi = (signed int)(p->nr_opp_tbl - 1);
 
-	if (relation == CPUFREQ_RELATION_L) {
-		for (i = (signed int)(p->nr_opp_tbl - 1); i >= 0; i--) {
-			if (cpu_dvfs_get_freq_by_idx(p, i) >= target_khz) {
-				new_opp_idx = i;
-				break;
+	/* OPP frequencies descend with index; binary search keeps the
+	 * linear scans' exact tie-breaking (last >= for L, first <= for H).
+	 */
+	while (lo <= hi) {
+		int mid = lo + (hi - lo) / 2;
+
+		if (relation == CPUFREQ_RELATION_L) {
+			if (cpu_dvfs_get_freq_by_idx(p, mid) >= target_khz) {
+				new_opp_idx = mid;
+				lo = mid + 1;
+			} else {
+				hi = mid - 1;
 			}
-		}
-	} else {		/* CPUFREQ_RELATION_H */
-		for (i = 0; i < (signed int)p->nr_opp_tbl; i++) {
-			if (cpu_dvfs_get_freq_by_idx(p, i) <= target_khz) {
-				new_opp_idx = i;
-				break;
+		} else {	/* CPUFREQ_RELATION_H */
+			if (cpu_dvfs_get_freq_by_idx(p, mid) <= target_khz) {
+				new_opp_idx = mid;
+				hi = mid - 1;
+			} else {
+				lo = mid + 1;
 			}
 		}
 	}
