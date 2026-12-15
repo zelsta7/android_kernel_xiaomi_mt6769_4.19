@@ -1618,7 +1618,7 @@ static void ovl_set_root_secctx(struct dentry *root, struct dentry *src)
 	err = __vfs_getxattr(src, src_inode, XATTR_NAME_SELINUX, ctx, len);
 	if (err > 0) {
 		int rc = security_inode_setsecurity(d_inode(root),
-						    XATTR_NAME_SELINUX,
+						    XATTR_SELINUX_SUFFIX,
 						    ctx, err, 0);
 
 		if (rc)
