@@ -18,6 +18,7 @@
 #include <linux/seq_file.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/exportfs.h>
+#include <linux/security.h>
 #include "overlayfs.h"
 
 MODULE_AUTHOR("Miklos Szeredi <miklos@szeredi.hu>");
@@ -1589,6 +1590,45 @@ static int ovl_check_overlapping_layers(struct super_block *sb,
 	return 0;
 }
 
+#ifdef CONFIG_SECURITY_SELINUX
+/*
+ * The overlay root inode is allocated before it is backed by upper/lower
+ * dentries and never receives a security label, leaving it "unlabeled".
+ * Domains without unlabeled search access then cannot traverse the mount
+ * root even though files below it carry correct labels via xattr copy-up.
+ * Initialise the root inode's label from the upper root (or from the top
+ * lower layer for upperless mounts). Failure is non-fatal: the label
+ * is left to lazy initialisation, as before.
+ */
+static void ovl_set_root_secctx(struct dentry *root, struct dentry *src)
+{
+	struct inode *src_inode = d_inode(src);
+	char *ctx;
+	ssize_t len;
+	int err;
+
+	len = __vfs_getxattr(src, src_inode, XATTR_NAME_SELINUX, NULL, 0);
+	if (len <= 0)
+		return;
+
+	ctx = kmalloc(len, GFP_KERNEL);
+	if (!ctx)
+		return;
+
+	err = __vfs_getxattr(src, src_inode, XATTR_NAME_SELINUX, ctx, len);
+	if (err > 0) {
+		int rc = security_inode_setsecurity(d_inode(root),
+						    XATTR_NAME_SELINUX,
+						    ctx, err, 0);
+
+		if (rc)
+			pr_warn_ratelimited("overlayfs: failed to set root label: %d\n",
+					    rc);
+	}
+	kfree(ctx);
+}
+#endif
+
 static int ovl_fill_super(struct super_block *sb, void *data, int silent)
 {
 	struct path upperpath = { };
@@ -1725,6 +1765,13 @@ static int ovl_fill_super(struct super_block *sb, void *data, int silent)
 	ovl_set_upperdata(d_inode(root_dentry));
 	ovl_inode_init(d_inode(root_dentry), upperpath.dentry,
 		       ovl_dentry_lower(root_dentry), NULL);
+
+#ifdef CONFIG_SECURITY_SELINUX
+	if (upperpath.dentry)
+		ovl_set_root_secctx(root_dentry, upperpath.dentry);
+	else if (ovl_dentry_lower(root_dentry))
+		ovl_set_root_secctx(root_dentry, ovl_dentry_lower(root_dentry));
+#endif
 
 	sb->s_root = root_dentry;
 	return 0;
