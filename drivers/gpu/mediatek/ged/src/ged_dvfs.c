@@ -602,26 +602,32 @@ bool ged_dvfs_gpu_freq_commit(unsigned long ui32NewFreqID,
 		}
 
 		/* thermal power limit */
-		if (ui32NewFreqID < mt_gpufreq_get_thermal_limit_index()) {
-			ui32NewFreqID = mt_gpufreq_get_thermal_limit_index();
-			g_CommitType = MTK_GPU_DVFS_TYPE_THERMAL;
-			if (unlikely(READ_ONCE(ged_log_perf_trace_enable)))
-				ged_log_perf_trace_counter("gpu_limit_idx",
-					(long long)
-					mt_gpufreq_get_thermal_limit_index(),
-					5566, 0, 0);
+		{
+			unsigned int thermal_idx =
+				mt_gpufreq_get_thermal_limit_index();
+
+			if (ui32NewFreqID < thermal_idx) {
+				ui32NewFreqID = thermal_idx;
+				g_CommitType = MTK_GPU_DVFS_TYPE_THERMAL;
+				if (unlikely(READ_ONCE(ged_log_perf_trace_enable)))
+					ged_log_perf_trace_counter("gpu_limit_idx",
+						(long long)thermal_idx,
+						5566, 0, 0);
+			}
 		}
 
 		g_ulCommitFreq = mt_gpufreq_get_freq_by_idx(ui32NewFreqID);
+		ged_commit_opp_freq = g_ulCommitFreq;
 
 #ifdef GED_DVFS_STRESS_TEST
 		if (ged_dvfs_stress_test == 1) {
 			get_random_bytes(&ui32NewFreqID, sizeof(ui32NewFreqID));
 			ui32NewFreqID = (ui32NewFreqID) % 16;
+			ged_commit_opp_freq =
+				mt_gpufreq_get_freq_by_idx(ui32NewFreqID);
 		}
 #endif
 		ged_commit_freq = ui32NewFreq;
-		ged_commit_opp_freq = mt_gpufreq_get_freq_by_idx(ui32NewFreqID);
 
 		/* do change */
 		if (ui32NewFreqID != ui32CurFreqID) {
