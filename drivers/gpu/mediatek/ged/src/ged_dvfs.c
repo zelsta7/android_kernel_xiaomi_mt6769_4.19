@@ -795,19 +795,38 @@ int ged_dvfs_vsync_offset_level_get(void)
 }
 
 
+/* OPPs descend in frequency. Find the last one meeting the target,
+ * saturating at index zero for requests above the maximum.
+ */
+static inline unsigned int ged_target_opp(unsigned long target)
+{
+	unsigned int lo = 0, hi = mt_gpufreq_get_dvfs_table_num();
+
+	/* Keep maximum-frequency requests cheap. */
+	if (hi < 2 || target > mt_gpufreq_get_freq_by_idx(1))
+		return 0;
+
+	lo = 1;
+	while (hi - lo > 1) {
+		unsigned int mid = lo + (hi - lo) / 2;
+
+		if (target > mt_gpufreq_get_freq_by_idx(mid))
+			hi = mid;
+		else
+			lo = mid;
+	}
+	return lo;
+}
+
 GED_ERROR ged_dvfs_um_commit(unsigned long gpu_tar_freq, bool bFallback)
 {
 #ifdef ENABLE_COMMON_DVFS
-	int i32MaxLevel = 0;
 	unsigned int ui32NewFreqID;
-	int i;
-	unsigned long gpu_freq;
 	unsigned int sentinalLoading = 0;
 	unsigned int ui32CurFreqID;
 
 	unsigned long ui32IRQFlags;
 
-	i32MaxLevel = (int)(mt_gpufreq_get_dvfs_table_num() - 1);
 	ui32CurFreqID = mt_gpufreq_get_cur_freq_index();
 
 	if (g_gpu_timer_based_emu)
@@ -881,18 +900,7 @@ GED_ERROR ged_dvfs_um_commit(unsigned long gpu_tar_freq, bool bFallback)
 		g_policy_tar_freq = g_um_gpu_tar_freq;
 		g_mode = 1;
 
-		ui32NewFreqID = i32MaxLevel;
-		for (i = 0; i <= i32MaxLevel; i++) {
-			gpu_freq = mt_gpufreq_get_freq_by_idx(i);
-
-			if (gpu_tar_freq > gpu_freq) {
-				if (i == 0)
-					ui32NewFreqID = 0;
-				else
-					ui32NewFreqID = i-1;
-				break;
-			}
-		}
+		ui32NewFreqID = ged_target_opp(gpu_tar_freq);
 	}
 
 	ged_log_buf_print(ghLogBuf_DVFS,
@@ -979,7 +987,7 @@ static void ged_dvfs_trigger_fb_dvfs(void)
 static int ged_dvfs_fb_gpu_dvfs(int t_gpu, int t_gpu_target,
 	int target_fps_margin, unsigned int force_fallback)
 {
-	int i, i32MaxLevel, gpu_freq_tar, ui32NewFreqID = 0;
+	int i, gpu_freq_tar, ui32NewFreqID = 0;
 	int ret_freq = -1;
 	static int gpu_freq_pre = -1;
 	static int num_pre_frames;
@@ -1134,7 +1142,6 @@ static int ged_dvfs_fb_gpu_dvfs(int t_gpu, int t_gpu_target,
 #endif
 
 	t_gpu_target = t_gpu_target * (1000 - gx_fb_dvfs_margin) / 1000;
-	i32MaxLevel = (int)(mt_gpufreq_get_dvfs_table_num() - 1);
 	gpu_freq_pre = mt_gpufreq_get_cur_freq() >> 10;
 
 	busy_cycle_cur = t_gpu * gpu_freq_pre;
@@ -1161,20 +1168,7 @@ static int ged_dvfs_fb_gpu_dvfs(int t_gpu, int t_gpu_target,
 	cur_frame_idx = (cur_frame_idx + 1) %
 		GED_DVFS_BUSY_CYCLE_MONITORING_WINDOW_NUM;
 
-	ui32NewFreqID = i32MaxLevel;
-	for (i = 0; i <= i32MaxLevel; i++) {
-		int gpu_freq;
-
-		gpu_freq = mt_gpufreq_get_freq_by_idx(i);
-
-		if (gpu_freq_tar > gpu_freq) {
-			if (i == 0)
-				ui32NewFreqID = 0;
-			else
-				ui32NewFreqID = i-1;
-			break;
-		}
-	}
+	ui32NewFreqID = ged_target_opp(max(gpu_freq_tar, 0));
 
 #ifdef GED_ENABLE_DYNAMIC_DVFS_MARGIN
 	if (dvfs_margin_mode == VARIABLE_MARGIN_MODE_OPP_INDEX)
