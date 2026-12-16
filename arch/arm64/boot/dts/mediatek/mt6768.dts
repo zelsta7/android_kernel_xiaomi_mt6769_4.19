@@ -509,6 +509,20 @@ firmware_class.path=/vendor/firmware";
 			alignment = <0 0x1000000>;
 			alloc-ranges = <0 0x40000000 0 0x80000000>;
 		};
+
+		/* DIAG (temporary, not committed): persistent console/oops log area.
+		 * Fixed 1 MiB region above the bootloader dtb/ramdisk load area
+		 * (dtb at 0x4bc80000) and clear of the videolfb framebuffer
+		 * at 0x7e605000. Layout: 7x64K dump records, 512K console,
+		 * 64K pmsg (sums to the 1 MiB region). */
+		ramoops_mem: pstore-reserved-memory@4c000000 {
+			compatible = "ramoops";
+			no-map;
+			reg = <0 0x4c000000 0 0x100000>;
+			record-size = <0x10000>;
+			console-size = <0x80000>;
+			pmsg-size = <0x10000>;
+		};
 	};
 
 	cpu_dbgapb: cpu_dbgapb@0e010000 {
