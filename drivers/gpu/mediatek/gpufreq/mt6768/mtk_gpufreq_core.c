@@ -1105,6 +1105,30 @@ static int mt_gpufreq_opp_dump_proc_show(struct seq_file *m, void *v)
 }
 
 /*
+ * PROCFS : show working OPP table (v2 interface)
+ */
+static int mt_gpufreq_gpu_working_opp_table_proc_show(struct seq_file *m,
+		void *v)
+{
+	int i;
+
+	if (!g_opp_table || !g_max_opp_idx_num ||
+	    g_segment_max_opp_idx > g_segment_min_opp_idx ||
+	    g_segment_min_opp_idx >= g_max_opp_idx_num)
+		return 0;
+
+	for (i = g_segment_max_opp_idx; i <= g_segment_min_opp_idx; i++) {
+		seq_printf(m, "[%02d] freq: %7d, volt: %6d, vsram: %6d\n",
+			   i - g_segment_max_opp_idx,
+			   g_opp_table[i].gpufreq_khz,
+			   g_opp_table[i].gpufreq_volt,
+			   g_opp_table[i].gpufreq_vsram);
+	}
+
+	return 0;
+}
+
+/*
  * PROCFS : show OPP power table
  */
 static int mt_gpufreq_power_dump_proc_show(struct seq_file *m, void *v)
@@ -1546,9 +1570,11 @@ PROC_FOPS_RO(gpufreq_var_dump);
 PROC_FOPS_RW(gpufreq_fixed_freq_volt);
 PROC_FOPS_RO(gpufreq_sb_idx);
 PROC_FOPS_RW(gpufreq_aging_test);
+PROC_FOPS_RO(gpufreq_gpu_working_opp_table);
 static int __mt_gpufreq_create_procfs(void)
 {
 	struct proc_dir_entry *dir = NULL;
+	struct proc_dir_entry *v2_dir = NULL;
 	int i;
 
 	struct pentry {
@@ -1577,6 +1603,15 @@ static int __mt_gpufreq_create_procfs(void)
 	for (i = 0; i < ARRAY_SIZE(entries); i++) {
 		if (!proc_create(entries[i].name, S_IRUGO | S_IWUSR | S_IWGRP, dir, entries[i].fops))
 			gpufreq_pr_err("@%s: create /proc/gpufreq/%s failed\n", __func__, entries[i].name);
+	}
+
+	v2_dir = proc_mkdir("gpufreqv2", NULL);
+	if (!v2_dir) {
+		gpufreq_pr_err("@%s: fail to create /proc/gpufreqv2\n", __func__);
+	} else if (!proc_create("gpu_working_opp_table", S_IRUGO, v2_dir,
+				&mt_gpufreq_gpu_working_opp_table_proc_fops)) {
+		gpufreq_pr_err("@%s: create /proc/gpufreqv2/gpu_working_opp_table failed\n",
+			       __func__);
 	}
 
 	return 0;

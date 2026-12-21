@@ -21,6 +21,8 @@ endif
 
 obj-y += perfmgr_main.o
 obj-y += base/
+obj-y += touch_boost/
+obj-y += powerhal_cpu_ctrl/
 
 #ifeq (,$(findstring mt8,$(CONFIG_MTK_PLATFORM)))
 obj-y += boost_ctrl/

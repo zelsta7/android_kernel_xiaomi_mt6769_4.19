@@ -12,6 +12,8 @@
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/proc_fs.h>
+#include <linux/kobject.h>
+#include <linux/sysfs.h>
 #include <linux/miscdevice.h>
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
@@ -1283,30 +1285,22 @@ out_fw:
 		release_firmware(fw);
 }
 
-static ssize_t dbg_cm_mgr_proc_write(struct file *file,
-		const char __user *buffer, size_t count, loff_t *pos)
+static ssize_t dbg_cm_mgr_do_write(char *buf, size_t count)
 {
-
 	int ret;
-	char *buf = (char *) __get_free_page(GFP_USER);
+	int i;
 	char cmd[64];
-	u32 val_1;
-	u32 val_2;
-
-	if (!buf)
-		return -ENOMEM;
-
-	ret = -EINVAL;
+	u32 val_1 = 0;
+	u32 val_2 = 0;
 
 	if (count >= PAGE_SIZE)
-		goto out;
-
-	ret = -EFAULT;
-
-	if (copy_from_user(buf, buffer, count))
-		goto out;
+		return -EINVAL;
 
 	buf[count] = '\0';
+	for (i = 0; i < count; i++) {
+		if (buf[i] == '^')
+			buf[i] = ' ';
+	}
 
 	ret = sscanf(buf, "%63s %d %d", cmd, &val_1, &val_2);
 	if (ret < 1) {
@@ -1605,15 +1599,90 @@ static ssize_t dbg_cm_mgr_proc_write(struct file *file,
 	}
 
 out:
-	free_page((unsigned long)buf);
-
 	if (ret < 0)
 		return ret;
 	return count;
 }
+
+static ssize_t dbg_cm_mgr_proc_write(struct file *file,
+		const char __user *buffer, size_t count, loff_t *pos)
+{
+	char *buf;
+	ssize_t ret;
+
+	if (count >= PAGE_SIZE)
+		return -EINVAL;
+
+	buf = (char *)__get_free_page(GFP_USER);
+	if (!buf)
+		return -ENOMEM;
+
+	if (copy_from_user(buf, buffer, count)) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	ret = dbg_cm_mgr_do_write(buf, count);
+out:
+	free_page((unsigned long)buf);
+	return ret;
+}
+
 MODULE_FIRMWARE(CPU_FW_FILE);
 
 PROC_FOPS_RW(dbg_cm_mgr);
+
+static struct kobject *cm_mgr_kobj;
+
+static ssize_t dbg_cm_mgr_sysfs_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	struct seq_file m;
+	char *tmp;
+	size_t count;
+
+	tmp = kzalloc(PAGE_SIZE * 2, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+
+	memset(&m, 0, sizeof(m));
+	m.buf = tmp;
+	m.size = PAGE_SIZE * 2;
+	dbg_cm_mgr_proc_show(&m, NULL);
+
+	count = m.count;
+	if (count >= PAGE_SIZE)
+		count = PAGE_SIZE - 1;
+	memcpy(buf, tmp, count);
+	buf[count] = '\0';
+	kfree(tmp);
+
+	return count;
+}
+
+static ssize_t dbg_cm_mgr_sysfs_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *ubuf, size_t count)
+{
+	char *buf;
+	ssize_t ret;
+
+	if (count >= PAGE_SIZE)
+		return -EINVAL;
+
+	buf = kmalloc(count + 1, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	memcpy(buf, ubuf, count);
+	ret = dbg_cm_mgr_do_write(buf, count);
+	kfree(buf);
+
+	return ret;
+}
+
+static struct kobj_attribute dbg_cm_mgr_sysfs_attr =
+	__ATTR(dbg_cm_mgr, 0660, dbg_cm_mgr_sysfs_show,
+	       dbg_cm_mgr_sysfs_store);
 
 static int create_cm_mgr_debug_fs(void)
 {
@@ -1646,6 +1715,16 @@ static int create_cm_mgr_debug_fs(void)
 					__func__,
 				    entries[i].name);
 	}
+
+	cm_mgr_kobj = kobject_create_and_add("cm_mgr", kernel_kobj);
+	if (!cm_mgr_kobj) {
+		pr_info("fail to create /sys/kernel/cm_mgr @ %s()\n",
+				__func__);
+		return 0;
+	}
+	if (sysfs_create_file(cm_mgr_kobj, &dbg_cm_mgr_sysfs_attr.attr))
+		pr_info("fail to create /sys/kernel/cm_mgr/dbg_cm_mgr @ %s()\n",
+				__func__);
 
 	return 0;
 }
