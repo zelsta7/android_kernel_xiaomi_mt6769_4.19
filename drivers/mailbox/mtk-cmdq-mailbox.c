@@ -1768,6 +1768,12 @@ static const struct mbox_chan_ops cmdq_mbox_chan_ops = {
 	.last_tx_done = cmdq_mbox_last_tx_done,
 };
 
+bool cmdq_mbox_is_native(struct mbox_chan *chan)
+{
+	return chan && chan->mbox && chan->mbox->ops == &cmdq_mbox_chan_ops;
+}
+EXPORT_SYMBOL(cmdq_mbox_is_native);
+
 u32 cmdq_thread_timeout_backup(struct cmdq_thread *thread, const u32 ms)
 {
 	u32 backup = thread->timeout_ms;

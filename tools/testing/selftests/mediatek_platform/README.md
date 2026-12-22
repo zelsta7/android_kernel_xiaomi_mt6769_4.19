@@ -15,6 +15,23 @@ The runner extracts current production C, rather than reimplementing its
 algorithm. Host shims provide allocation, locks, policy/QoS calls and mailbox
 events. ASan/UBSan is the default. TSan requires a working host runtime.
 
+Focused native-backend gate check (EXT and non-EXT):
+
+```
+python3 tools/testing/selftests/mediatek_platform/run.py --cmdq-only \
+  --negative-controls \
+  --output /tmp/opencode/eternal-platform-fixes-20261222/backend-gate/asan
+```
+
+The backend capability helper's actual production body is extracted, not a
+stubbed true/false answer. Secure/bridge/unknown ops (including identical ops
+contents at different addresses), missing channel/controller/ops and NULL
+clients reject before allocation, packet mutation, finalize, send or queue.
+Both NULL/non-NULL callbacks and forced allocation failure are checked. Native
+fault/race cases and raw-async behavior remain covered. Removing the backend
+gate must fail each of the two configuration tests. This rejects unsupported
+threaded pairings; it does not repair or certify their raw backends.
+
 Coverage:
 
 - Actual non-EXT CMDQ async/threaded functions, queue callback/worker, VCU

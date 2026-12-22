@@ -392,6 +392,10 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 int cmdq_pkt_wait_complete(struct cmdq_pkt *pkt);
 
 /*
+ * Only ordinary native GCE channels support threaded ownership (EXT or not).
+ * Secure, bridge and unknown controllers return -EOPNOTSUPP before allocation,
+ * packet mutation or submission: no work is queued and no callback can follow.
+ * Requires a live client/workqueue and a finite, non-resubmitted packet.
  * Negative return: no completion callback, caller retains packet ownership.
  * Nonnegative return: the completion callback, if supplied, owns cleanup;
  * it may run before this function returns, but never while async submission

@@ -36,6 +36,8 @@ def main():
     p.add_argument('--sanitize', default='address,undefined')
     p.add_argument('--negative-controls', action='store_true',
                    help='also require deliberately regressed production C to fail')
+    p.add_argument('--cmdq-only', action='store_true',
+                   help='run only non-EXT/EXT CMDQ and backend-gate tests')
     a = p.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     a.output = a.output.resolve()
@@ -96,8 +98,14 @@ def main():
                                             'dbg_cm_mgr_platform_write'))
         variants.append(('cm_' + chip, 'cm', ('#define HAS_PLATFORM\n' if chip != 'weak' else '') +
                          platform + cm_decl + cm_c))
+    if a.cmdq_only:
+        variants = [v for v in variants if v[0] in {'cmdq', 'cmdq_ext'}]
     for name, kind, production in variants:
         template = (HERE / (kind + '_test.c')).read_text()
+        if kind in {'cmdq', 'cmdq_ext'}:
+            backend = (HERE / 'cmdq_backend_shim.h').read_text().replace(
+                '/* BACKEND_HELPER_C */', function(mailbox, 'cmdq_mbox_is_native'))
+            template = template.replace('/* BACKEND_SHIMS */', backend)
         if kind in {'cpu', 'hotplug'}:
             template = template.replace('/* PPM_SHIMS */',
                 (HERE / 'ppm_test.c').read_text().split('/* PRODUCTION_C */')[0])
@@ -112,6 +120,20 @@ def main():
             cmd += ['-fsanitize=' + a.sanitize]
         subprocess.run(cmd + [str(generated), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True, cwd=a.output)
+        if a.negative_controls and name in {'cmdq', 'cmdq_ext'}:
+            gate = ('\tif (!client || !cmdq_mbox_is_native(client->chan))\n'
+                    '\t\treturn -EOPNOTSUPP;\n')
+            assert generated.read_text().count(gate) == 1
+            mutant = generated.read_text().replace(gate, '')
+            negative = a.output / (name + '_backend_gate_negative.c')
+            negative.write_text(mutant)
+            negative_exe = a.output / (name + '_backend_gate_negative')
+            subprocess.run(cmd + [str(negative), '-o', str(negative_exe)], check=True)
+            with (a.output / (name + '_backend_gate_negative.log')).open('w') as log:
+                failed = subprocess.run([str(negative_exe)], cwd=a.output,
+                                        stdout=log, stderr=subprocess.STDOUT)
+            assert failed.returncode, 'missing backend gate unexpectedly passed: ' + name
+            print('PASS missing-backend-gate negative control rejected:', name)
         if a.negative_controls and name in {'cmdq', 'ppm', 'cm_weak', 'cpu'}:
             if name == 'cmdq':
                 old = subprocess.check_output(['git', 'show',

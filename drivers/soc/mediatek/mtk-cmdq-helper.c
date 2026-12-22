@@ -1993,13 +1993,19 @@ static void cmdq_pkt_flush_q_cb(struct cmdq_cb_data data)
 s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data)
 {
-	struct cmdq_flush_item *item_q = kzalloc(sizeof(*item_q), GFP_KERNEL);
-	struct cmdq_client *client = pkt->cl;
-	struct client_priv *priv = client->cl_priv;
+	struct cmdq_flush_item *item_q;
+	struct cmdq_client *client = pkt ? pkt->cl : NULL;
+	struct client_priv *priv;
 	unsigned long flags;
 	bool pending;
 	s32 err;
 
+	/* Other controllers do not provide the terminal-completion contract. */
+	if (!client || !cmdq_mbox_is_native(client->chan))
+		return -EOPNOTSUPP;
+
+	priv = client->cl_priv;
+	item_q = kzalloc(sizeof(*item_q), GFP_KERNEL);
 	if (!item_q)
 		return -ENOMEM;
 
