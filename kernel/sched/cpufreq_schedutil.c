@@ -38,7 +38,7 @@ struct sugov_policy {
 	bool			ext_up_set;
 	bool			ext_down_set;
 
-	raw_spinlock_t		update_lock;	/* For shared policies */
+	raw_spinlock_t		update_lock;	/* Updates and rate-limit sysfs */
 	u64			last_freq_update_time;
 	s64			min_rate_limit_ns;
 	s64			up_rate_delay_ns;
@@ -94,10 +94,10 @@ static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
 	 */
 	sg_policy->up_rate_delay_ns =
 		(s64)(sg_policy->ext_up_set ? sg_policy->ext_up_rate_limit_us :
-		      sg_policy->tunables->up_rate_limit_us) * NSEC_PER_USEC;
+		      READ_ONCE(sg_policy->tunables->up_rate_limit_us)) * NSEC_PER_USEC;
 	sg_policy->down_rate_delay_ns =
 		(s64)(sg_policy->ext_down_set ? sg_policy->ext_down_rate_limit_us :
-		      sg_policy->tunables->down_rate_limit_us) * NSEC_PER_USEC;
+		      READ_ONCE(sg_policy->tunables->down_rate_limit_us)) * NSEC_PER_USEC;
 	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
 					 sg_policy->down_rate_delay_ns);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
@@ -569,13 +569,16 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	unsigned int next_f;
 	bool busy;
 
+	/* Serialize rate-limit reads with sysfs, even for a single-CPU policy. */
+	raw_spin_lock(&sg_policy->update_lock);
+
 	sugov_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
 
 	ignore_dl_rate_limit(sg_cpu, sg_policy);
 
 	if (!sugov_should_update_freq(sg_policy, time))
-		return;
+		goto unlock;
 
 	/* Limits may have changed, don't skip frequency update */
 	busy = !sg_policy->need_freq_update && sugov_cpu_is_busy(sg_cpu);
@@ -601,19 +604,13 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 		policy->cur = next_f;
 	}
 #else
-	/*
-	 * This code runs under rq->lock for the target CPU, so it won't run
-	 * concurrently on two different CPUs for the same target and it is not
-	 * necessary to acquire the lock in the fast switch case.
-	 */
-	if (sg_policy->policy->fast_switch_enabled) {
+	if (sg_policy->policy->fast_switch_enabled)
 		sugov_fast_switch(sg_policy, time, next_f);
-	} else {
-		raw_spin_lock(&sg_policy->update_lock);
+	else
 		sugov_deferred_update(sg_policy, time, next_f);
-		raw_spin_unlock(&sg_policy->update_lock);
-	}
 #endif
+unlock:
+	raw_spin_unlock(&sg_policy->update_lock);
 }
 
 
@@ -740,7 +737,7 @@ static ssize_t sugov_ext_up_rate_limit_us_show(struct kobject *kobj,
 
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	value = sg_policy->ext_up_set ? sg_policy->ext_up_rate_limit_us :
-		sg_policy->tunables->up_rate_limit_us;
+		READ_ONCE(sg_policy->tunables->up_rate_limit_us);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 	return sprintf(buf, "%u\n", value);
 }
@@ -777,7 +774,7 @@ static ssize_t sugov_ext_down_rate_limit_us_show(struct kobject *kobj,
 
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	value = sg_policy->ext_down_set ? sg_policy->ext_down_rate_limit_us :
-		sg_policy->tunables->down_rate_limit_us;
+		READ_ONCE(sg_policy->tunables->down_rate_limit_us);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 	return sprintf(buf, "%u\n", value);
 }
@@ -822,10 +819,7 @@ static int sugov_ext_register(struct sugov_policy *sg_policy,
 	struct sugov_ext *ext;
 	int ret;
 
-	sg_policy->ext_up_rate_limit_us = sg_policy->tunables->up_rate_limit_us;
-	sg_policy->ext_down_rate_limit_us = sg_policy->tunables->down_rate_limit_us;
-	sg_policy->ext_up_set = false;
-	sg_policy->ext_down_set = false;
+	/* Overrides start unset in sugov_policy_alloc(), before list publication. */
 	sugov_update_rate_limit_us(sg_policy);
 
 	ext = kzalloc(sizeof(*ext), GFP_KERNEL);
@@ -838,6 +832,8 @@ static int sugov_ext_register(struct sugov_policy *sg_policy,
 	ext->down_rate_limit_attr = (struct kobj_attribute)
 		__ATTR(down_rate_limit_us, 0644, sugov_ext_down_rate_limit_us_show,
 		       sugov_ext_down_rate_limit_us_store);
+	sysfs_attr_init(&ext->up_rate_limit_attr.attr);
+	sysfs_attr_init(&ext->down_rate_limit_attr.attr);
 	kobject_init(&ext->kobj, &sugov_ext_ktype);
 	ret = kobject_add(&ext->kobj, &policy->kobj, "sugov_ext");
 	if (ret) {
@@ -870,6 +866,7 @@ static void sugov_ext_unregister(struct sugov_policy *sg_policy)
 	if (!ext)
 		return;
 	sg_policy->ext = NULL;
+	/* Removal drains active callbacks before sg_policy or tunables are freed. */
 	sysfs_remove_file(&ext->kobj, &ext->up_rate_limit_attr.attr);
 	sysfs_remove_file(&ext->kobj, &ext->down_rate_limit_attr.attr);
 	ext->sg_policy = NULL;
@@ -881,14 +878,14 @@ static ssize_t up_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
 
-	return sprintf(buf, "%u\n", tunables->up_rate_limit_us);
+	return sprintf(buf, "%u\n", READ_ONCE(tunables->up_rate_limit_us));
 }
 
 static ssize_t down_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
 
-	return sprintf(buf, "%u\n", tunables->down_rate_limit_us);
+	return sprintf(buf, "%u\n", READ_ONCE(tunables->down_rate_limit_us));
 }
 
 static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
@@ -901,7 +898,7 @@ static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	tunables->up_rate_limit_us = rate_limit_us;
+	WRITE_ONCE(tunables->up_rate_limit_us, rate_limit_us);
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
 		sugov_update_rate_limit_us(sg_policy);
@@ -920,7 +917,7 @@ static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	tunables->down_rate_limit_us = rate_limit_us;
+	WRITE_ONCE(tunables->down_rate_limit_us, rate_limit_us);
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
 		sugov_update_rate_limit_us(sg_policy);

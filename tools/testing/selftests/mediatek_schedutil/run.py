@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""Extract current schedutil helpers and test them with native ASan/UBSan."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+HELPERS = (
+    'sugov_update_rate_limit_us', 'sugov_should_update_freq',
+    'sugov_up_down_rate_limit', 'sugov_update_next_freq',
+    'sugov_ext_up_rate_limit_us_show', 'sugov_ext_up_rate_limit_us_store',
+    'sugov_ext_down_rate_limit_us_show', 'sugov_ext_down_rate_limit_us_store',
+    'up_rate_limit_us_show', 'down_rate_limit_us_show',
+    'up_rate_limit_us_store', 'down_rate_limit_us_store',
+)
+
+
+def lexical_code(source):
+    """Blank comments/strings while retaining offsets for brace matching."""
+    pattern = r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+    return re.sub(pattern, lambda m: re.sub(r'[^\n]', ' ', m.group()),
+                  source, flags=re.S)
+
+
+def function(source, name):
+    code = lexical_code(source)
+    pattern = r'^(?:[A-Za-z_]\w*[ \t*]+)*' + re.escape(name) + r'\s*\('
+    match = re.search(pattern, code, re.M)
+    if not match:
+        raise AssertionError('function not found: ' + name)
+    start = match.start()
+    # Include a return type on the previous line, used by the shared callback.
+    if code[start:].startswith(name + '('):
+        previous = code.rfind('\n', 0, max(0, start - 1)) + 1
+        if code[previous:start].strip() == 'static void':
+            start = previous
+    brace = code.index('{', match.end())
+    assert ';' not in code[match.end():brace], 'unexpected prototype: ' + name
+    depth = 1
+    end = brace + 1
+    while depth:
+        depth += (code[end] == '{') - (code[end] == '}')
+        end += 1
+    return start, source[start:end] + '\n'
+
+
+def source_evidence(source, output):
+    bodies = {}
+    report = []
+
+    def record(path, name):
+        contents = source if path == 'kernel/sched/cpufreq_schedutil.c' else (
+            ROOT / path).read_text()
+        start, body = function(contents, name)
+        line = contents.count('\n', 0, start) + 1
+        report.append('\n{}:{} {}\n'.format(path, line, name))
+        report.extend('{}: {}\n'.format(i, text) for i, text in
+                      enumerate(body.splitlines(), line))
+        return body
+
+    for name in HELPERS + ('sugov_update_single', 'sugov_update_shared',
+                           'sugov_ext_register', 'sugov_ext_unregister',
+                           'sugov_policy_alloc', 'sugov_init', 'sugov_exit'):
+        bodies[name] = record('kernel/sched/cpufreq_schedutil.c', name)
+
+    single = lexical_code(bodies['sugov_update_single'])
+    assert single.count('raw_spin_lock(') == single.count('raw_spin_unlock(') == 1
+    assert single.index('raw_spin_lock(') < single.index('sugov_should_update_freq(')
+    assert single.index('sugov_deferred_update(') < single.index('raw_spin_unlock(')
+    assert not re.search(r'\breturn\b', single), 'early exit must unlock'
+    shared = bodies['sugov_update_shared']
+    assert shared.index('raw_spin_lock(') < shared.index('sugov_should_update_freq(')
+    assert shared.index('sugov_update_next_freq(') < shared.index('raw_spin_unlock(')
+    assert 'mt_cpufreq_find_close_freq(cid, next_f)' in shared
+    assert shared.count('mt_cpufreq_set_by_wfi_load_cluster(') == 1
+    for name in ('sugov_update_rate_limit_us',) + HELPERS[4:8]:
+        body = bodies[name]
+        assert 'raw_spin_lock_irqsave(' in body
+        assert 'raw_spin_unlock_irqrestore(' in body
+    for direction in ('up', 'down'):
+        field = 'tunables->' + direction + '_rate_limit_us'
+        assert 'READ_ONCE(sg_policy->' + field + ')' in bodies[
+            'sugov_update_rate_limit_us']
+        assert 'READ_ONCE(sg_policy->' + field + ')' in bodies[
+            'sugov_ext_' + direction + '_rate_limit_us_show']
+        assert 'READ_ONCE(' + field + ')' in bodies[direction + '_rate_limit_us_show']
+        assert 'WRITE_ONCE(' + field + ', rate_limit_us)' in bodies[
+            direction + '_rate_limit_us_store']
+    registration = bodies['sugov_ext_register']
+    assert not re.search(r'ext_(?:up|down)_set\s*=', registration)
+    assert 'kzalloc(' in bodies['sugov_policy_alloc']
+    assert registration.count('sysfs_attr_init(') == 2
+    removal = bodies['sugov_ext_unregister']
+    assert removal.rindex('sysfs_remove_file(') < removal.index('ext->sg_policy = NULL')
+    assert removal.index('ext->sg_policy = NULL') < removal.index('kobject_put(')
+    exit_body = bodies['sugov_exit']
+    assert exit_body.index('sugov_ext_unregister(') < exit_body.index('gov_attr_set_put(')
+    assert exit_body.index('gov_attr_set_put(') < exit_body.index('sugov_policy_free(')
+
+    attr_path = 'drivers/cpufreq/cpufreq_governor_attr_set.c'
+    store = record(attr_path, 'governor_store')
+    assert store.index('mutex_lock(') < store.index('gattr->store(')
+    assert store.index('gattr->store(') < store.index('mutex_unlock(')
+    for name in ('gov_attr_set_get', 'gov_attr_set_put'):
+        body = record(attr_path, name)
+        assert 'mutex_lock(&attr_set->update_lock)' in body
+    sysfs = record('fs/sysfs/file.c', 'sysfs_remove_file_ns')
+    assert 'kernfs_remove_by_name_ns(' in sysfs
+    remove = record('fs/kernfs/dir.c', 'kernfs_remove_by_name_ns')
+    assert '__kernfs_remove(' in remove
+    remove = record('fs/kernfs/dir.c', '__kernfs_remove')
+    assert 'kernfs_drain(' in remove
+    drain = record('fs/kernfs/dir.c', 'kernfs_drain')
+    assert 'wait_event(' in drain and 'KN_DEACTIVATED_BIAS' in drain
+    active = record('fs/kernfs/dir.c', 'kernfs_get_active')
+    assert 'atomic_inc_unless_negative(' in active
+
+    report.insert(0, 'PASS: source-shape checks for callback/sysfs locking, base\n'
+                  'access annotations, initialization, removal-before-free,\n'
+                  'kernfs draining and retained resolved-OPP submission.\n'
+                  'These are source assertions, not lockdep/KCSAN execution.\n')
+    (output / 'source-evidence.txt').write_text(''.join(report))
+    print(report[0], end='')
+
+
+def run_suite(output, compiler):
+    source = (ROOT / 'kernel/sched/cpufreq_schedutil.c').read_text()
+    source_evidence(source, output)
+    helpers = output / 'sugov_helpers.h'
+    helpers.write_text('/* Extracted at test time; do not track this file. */\n' +
+                       '\n'.join(function(source, name)[1] for name in HELPERS))
+    binary = output / 'schedutil_native'
+    command = shlex.split(compiler) + [
+        '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+        '-Wno-unused-parameter', '-UNDEBUG', '-fsanitize=address,undefined',
+        '-fno-sanitize-recover=all', '-fno-omit-frame-pointer', '-pthread',
+        '-I' + str(HERE), '-I' + str(output), str(HERE / 'native_test.c'),
+        '-o', str(binary),
+    ]
+    (output / 'compile-command.txt').write_text(
+        ' '.join(shlex.quote(arg) for arg in command) + '\n')
+    result = subprocess.run(command, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, universal_newlines=True)
+    (output / 'compile.log').write_text(result.stdout)
+    print(result.stdout, end='')
+    if result.returncode:
+        return result.returncode
+    env = os.environ.copy()
+    env.setdefault('ASAN_OPTIONS', 'halt_on_error=1')
+    env.setdefault('UBSAN_OPTIONS', 'halt_on_error=1:print_stacktrace=1')
+    result = subprocess.run([str(binary)], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, universal_newlines=True)
+    (output / 'native-asan-ubsan.log').write_text(
+        result.stdout + 'exit={}\n'.format(result.returncode))
+    print(result.stdout, end='')
+    return result.returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--cc', default=os.environ.get('HOSTCC', 'cc'),
+                        help='native host compiler command (default: HOSTCC or cc)')
+    parser.add_argument('--output', type=Path,
+                        help='retain artifacts in a NEW directory outside the checkout')
+    args = parser.parse_args()
+    if args.output:
+        output = args.output.resolve()
+        if output == ROOT or ROOT in output.parents:
+            parser.error('--output must be outside the checkout')
+        output.mkdir(parents=True, exist_ok=False)
+        print('Artifacts: ' + str(output))
+        return run_suite(output, args.cc)
+    preferred = Path('/tmp/opencode')
+    parent = str(preferred) if preferred.is_dir() else None
+    with tempfile.TemporaryDirectory(prefix='mediatek-schedutil-', dir=parent) as temp:
+        print('Temporary artifacts (removed after run): ' + temp)
+        return run_suite(Path(temp), args.cc)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (AssertionError, OSError, ValueError) as error:
+        print('FAIL: ' + str(error), file=sys.stderr)
+        sys.exit(1)
