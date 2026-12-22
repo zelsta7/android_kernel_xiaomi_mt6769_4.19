@@ -8,7 +8,16 @@ static bool is_supported_manager_package(const char *pkg)
 		!strcmp(pkg, "com.rifsxd.ksunext") ||
 		!strcmp(pkg, "com.rifsxd.ksunext.dev") ||
 		!strcmp(pkg, "com.resukisu.resukisu") ||
-		!strcmp(pkg, "com.resukisu.resukisu.dev");
+		!strcmp(pkg, "com.resukisu.resukisu.dev") ||
+		!strcmp(pkg, "com.kazesu.manager");
+}
+
+static bool manager_package_matches_signature(const char *pkg, u8 signature_index)
+{
+	/* The Kaze release key is trusted only for its exact release package. */
+	if (signature_index == KSU_SIGNATURE_INDEX_KAZESU)
+		return !strcmp(pkg, "com.kazesu.manager");
+	return strcmp(pkg, "com.kazesu.manager") != 0;
 }
 
 #define SYSTEM_PACKAGES_LIST_PATH "/data/system/packages.list"
@@ -30,6 +39,10 @@ static bool crown_manager(const char *apk_dir, const char *apk,
 		pr_err("crown_manager: failed to get package name from %s\n", apk_dir);
 		return false;
 	}
+
+	/* A rejected pairing is a complete scan result, not a transient failure. */
+	if (!manager_package_matches_signature(pkg, signature_index))
+		return true;
 
 	list_for_each_entry (np, uid_data, list) {
 		if (strncmp(np->package, pkg, KSU_MAX_PACKAGE_NAME) == 0) {

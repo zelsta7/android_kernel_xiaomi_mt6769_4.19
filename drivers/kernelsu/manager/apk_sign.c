@@ -94,6 +94,8 @@ static const struct ksu_manager_certificate manager_certificates[] = {
 	{ EXPECTED_SIZE_KSUN, EXPECTED_HASH_KSUN, KSU_MANAGER_KSUN, KSU_SIGNATURE_INDEX_KSUN },
 	// Baka-SU/BakaSU (ReSukiSU release signing key)
 	{ EXPECTED_SIZE_BAKASU, EXPECTED_HASH_BAKASU, KSU_MANAGER_BKSU, KSU_SIGNATURE_INDEX_BAKASU },
+	// KazeSU v1.0.2 release signing key
+	{ EXPECTED_SIZE_KAZESU, EXPECTED_HASH_KAZESU, KSU_MANAGER_KAZESU, KSU_SIGNATURE_INDEX_KAZESU },
 };
 
 static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, u8 *matched_index,
@@ -450,6 +452,8 @@ enum ksu_manager_type ksu_manager_type_from_signature_index(u8 signature_index)
 		return KSU_MANAGER_OFFICIAL;
 	case KSU_SIGNATURE_INDEX_KSUN:
 		return KSU_MANAGER_KSUN;
+	case KSU_SIGNATURE_INDEX_KAZESU:
+		return KSU_MANAGER_KAZESU;
 	default:
 		return KSU_MANAGER_UNKNOWN;
 	}

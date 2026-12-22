@@ -9,17 +9,19 @@
 /*
  * Signature indices reported through KSU_IOCTL_GET_MANAGERS. They match the
  * BakaSU ABI: 0 BakaSU, 1 official KernelSU, 2 KernelSU-Next, 255 dynamic.
+ * Local extension: 3 KazeSU.
  * 254 and 253 are reserved for debug and legacy toolkit managers.
  */
 #define KSU_SIGNATURE_INDEX_BAKASU 0
 #define KSU_SIGNATURE_INDEX_OFFICIAL 1
 #define KSU_SIGNATURE_INDEX_KSUN 2
+#define KSU_SIGNATURE_INDEX_KAZESU 3
 #define KSU_SIGNATURE_INDEX_KSU_TOOLKIT 253
 #define KSU_SIGNATURE_INDEX_KSU_DEBUG 254
 #define KSU_SIGNATURE_INDEX_DYNAMIC_MANAGER 255
 
 /*
- * Multiple managers (official KernelSU / KernelSU-Next / BakaSU) may be
+ * Multiple managers (official KernelSU / KernelSU-Next / BakaSU / KazeSU) may be
  * installed at the same time. Every verified manager APK gets its own slot,
  * so all of them are crowned, get the driver fd and get seccomp disabled.
  */
