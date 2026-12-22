@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "host_shim.h"
+#include "lifecycle_shim.h"
+#include "vendor_helpers.h"
+#include "core_helpers.h"
 #include "sugov_helpers.h"
 
 static struct cpufreq_policy cp = { .can_update = true };
@@ -96,6 +99,194 @@ static void *global_writer(void *arg)
 		       (ssize_t)strlen(v));
 	}
 	return NULL;
+}
+
+static void lifecycle_tests(void)
+{
+	for (int stage = 0; stage <= 4; stage++) {
+		struct sugov_tunables t;
+		struct sugov_policy p;
+		int ret;
+
+		init_tunables(&t);
+		init_policy(&p, &t);
+		fault_stage = stage;
+		file_stage = 0;
+		inject_store = stage == 4 || stage == 0;
+		release_store = false;
+		ret = sugov_ext_register(&p, &cp);
+		assert(ret == (stage ? -ENOMEM : 0));
+		if (!stage) {
+			assert(p.ext && files_live == 2);
+			assert(sugov_ext_up_rate_limit_us_store(&p.ext->kobj, NULL, "77", 2) == 2);
+			sugov_ext_unregister(&p);
+		} else {
+			assert(!p.ext && !p.ext_up_set && !p.ext_down_set);
+			check(&p, 1000, 2000);
+			assert(up_rate_limit_us_store(&t.attr_set, "123", 3) == 3);
+			check(&p, 123, 2000);
+		}
+		assert(!allocations && !files_live && !objects_added);
+		assert(!pthread_mutex_destroy(&p.update_lock));
+	}
+	assert(reset_after_drain == 2);
+}
+
+struct notifications {
+	struct sugov_policy *p;
+	unsigned int ack;
+};
+
+static void *limit_notifier(void *data)
+{
+	struct notifications *n = data;
+
+	for (unsigned int i = 1; i <= 30000; i++) {
+		WRITE_ONCE(n->p->limits_changed, true);
+		while (__atomic_load_n(&n->ack, __ATOMIC_ACQUIRE) != i)
+			sched_yield();
+	}
+	return NULL;
+}
+
+static void concurrent_notifications(void)
+{
+	struct sugov_tunables t;
+	struct sugov_policy p;
+	struct notifications n = { .p = &p };
+	pthread_t thread;
+
+	init_tunables(&t);
+	init_policy(&p, &t);
+	p.next_freq = 1000000;
+	p.last_freq_update_time = 1;
+	assert(!pthread_create(&thread, NULL, limit_notifier, &n));
+	for (unsigned int i = 1; i <= 30000; i++) {
+		while (!sugov_should_update_freq(&p, i + 1))
+			sched_yield();
+		assert(p.need_freq_update);
+		assert(sugov_update_next_freq(&p, i + 1, 1000000));
+		assert(!p.need_freq_update);
+		__atomic_store_n(&n.ack, i, __ATOMIC_RELEASE);
+	}
+	assert(!pthread_join(thread, NULL));
+	assert(!p.limits_changed);
+	assert(!pthread_mutex_destroy(&p.update_lock));
+}
+
+static void forced_commit_tests(void)
+{
+	struct sugov_tunables t;
+	struct sugov_policy p;
+
+	init_tunables(&t);
+	init_policy(&p, &t);
+	p.next_freq = 1500000;
+	p.last_freq_update_time = 100;
+	for (unsigned int i = 0; i < 6; i++) {
+		unsigned int next = (i & 1) ? 1500000 : 1000000;
+
+		p.limits_changed = true;
+		assert(sugov_should_update_freq(&p, 101 + i));
+		assert(p.need_freq_update && !p.limits_changed);
+		assert(sugov_update_next_freq(&p, 101 + i, next));
+		assert(!p.need_freq_update && p.last_freq_update_time == 101 + i);
+		assert(!sugov_update_next_freq(&p, 101 + i, next));
+		assert(!sugov_should_update_freq(&p, 101 + i));
+	}
+	p.limits_changed = true;
+	assert(sugov_should_update_freq(&p, 108));
+	assert(sugov_update_next_freq(&p, 108, p.next_freq));
+	assert(!p.need_freq_update && p.last_freq_update_time == 108);
+	p.limits_changed = true;
+	assert(sugov_should_update_freq(&p, 109));
+	assert(!sugov_update_next_freq(&p, 109, 0));
+	assert(!p.need_freq_update && p.last_freq_update_time == 108);
+	assert(!sugov_should_update_freq(&p, 110));
+	p.limits_changed = true;
+	assert(sugov_should_update_freq(&p, 110));
+	/* A second notification after consumption must survive the commit. */
+	p.limits_changed = true;
+	assert(sugov_update_next_freq(&p, 110, 900000));
+	assert(p.limits_changed && !p.need_freq_update);
+	assert(sugov_should_update_freq(&p, 111));
+	assert(sugov_update_next_freq(&p, 111, 900000));
+	assert(!sugov_should_update_freq(&p, 111));
+	assert(!pthread_mutex_destroy(&p.update_lock));
+}
+
+static void bounded_opp_tests(void)
+{
+	struct cpufreq_frequency_table table[] = {
+		{ 1500000 }, { CPUFREQ_ENTRY_INVALID }, { 500000 },
+		{ 1450000 }, { 1000000 }, { 0 }, { CPUFREQ_TABLE_END }
+	};
+	struct cpufreq_frequency_table vendor[] = {
+		{ 1500000 }, { 1450000 }, { 1000000 }, { 500000 }, { CPUFREQ_TABLE_END }
+	};
+	struct cpufreq_frequency_table ascending[] = {
+		{ 500000 }, { 1000000 }, { 1450000 }, { 1500000 }, { CPUFREQ_TABLE_END }
+	};
+	struct cpufreq_frequency_table mismatch[] = {
+		{ 1500000 }, { 1000000 }, { 500000 }, { CPUFREQ_TABLE_END }
+	};
+	struct sugov_policy p = { .policy = &cp };
+	unsigned int bounds[] = { 0, 499999, 500000, 500001, 999999, 1000000,
+		1000001, 1449999, 1450000, 1450001, 1475000, 1499999, 1500000, 1500001 };
+
+	cp.freq_table = table;
+	vendor_table = vendor;
+	for (unsigned int a = 0; a < sizeof(bounds) / sizeof(*bounds); a++)
+	for (unsigned int b = 0; b < sizeof(bounds) / sizeof(*bounds); b++)
+	for (unsigned int c = 0; c < sizeof(bounds) / sizeof(*bounds); c++) {
+		unsigned int best_above = UINT_MAX, best_below = 0, target, result;
+		struct cpufreq_frequency_table *pos;
+
+		cp.min = bounds[a]; cp.max = bounds[b];
+		target = clamp_val(bounds[c], cp.min, cp.max);
+		cpufreq_for_each_valid_entry(pos, table) {
+			unsigned int f = pos->frequency;
+			if (!f || f < cp.min || f > cp.max)
+				continue;
+			if (f >= target) best_above = min(best_above, f);
+			else best_below = max(best_below, f);
+		}
+		result = sugov_resolve_freq(&p, bounds[c]);
+		assert(result == (best_above == UINT_MAX ? best_below : best_above));
+		if (result) {
+			assert(result >= cp.min && result <= cp.max);
+			assert(mt_cpufreq_find_close_freq(0, result) == result);
+		}
+	}
+	cp.min = 500000; cp.max = 1475000;
+	/* A driver contradicting the final exact OPP must not be submitted. */
+	resolver_result = 1500000;
+	assert(!sugov_resolve_freq(&p, 1700000));
+	resolver_result = 0;
+	cp.freq_table = NULL;
+#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
+	assert(!sugov_resolve_freq(&p, 1475000));
+#else
+	assert(sugov_resolve_freq(&p, 1475000) == 1475000);
+#endif
+	cp.freq_table = table;
+	/* Execute the real core target_index branch and its sorted L lookup. */
+	cp.freq_table_sorted = CPUFREQ_TABLE_SORTED_DESCENDING;
+	cp.freq_table = vendor;
+	test_driver.target_index = true;
+	assert(sugov_resolve_freq(&p, 1700000) == 1450000);
+	assert(cp.cached_target_freq == 1450000 && cp.cached_resolved_idx == 1);
+	cp.freq_table = ascending;
+	cp.freq_table_sorted = CPUFREQ_TABLE_SORTED_ASCENDING;
+	assert(sugov_resolve_freq(&p, 1700000) == 1450000);
+	assert(cp.cached_target_freq == 1450000 && cp.cached_resolved_idx == 2);
+	test_driver.target_index = false;
+	vendor_table = mismatch;
+#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
+	assert(!sugov_resolve_freq(&p, 1700000));
+#else
+	assert(sugov_resolve_freq(&p, 1700000) == 1450000);
+#endif
 }
 
 int main(void)
@@ -207,7 +398,12 @@ int main(void)
 	check(&p6, 0, 5000);
 	assert(!pthread_mutex_destroy(&p0.update_lock));
 	assert(!pthread_mutex_destroy(&p6.update_lock));
+	lifecycle_tests();
+	forced_commit_tests();
+	concurrent_notifications();
+	bounded_opp_tests();
 	puts("PASS: extracted production rate/sysfs helpers, policy/direction isolation,");
 	puts("base precedence, bounds, restoration, direction/cache gates, pthread stress");
+	puts("PASS: registration failure stages, concurrent callback drain/reset, forced one-shot commits, bounded OPP intervals");
 	return 0;
 }

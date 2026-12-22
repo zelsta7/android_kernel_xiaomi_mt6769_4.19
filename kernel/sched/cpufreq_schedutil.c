@@ -47,6 +47,16 @@ struct sugov_policy {
 	unsigned int		cached_raw_freq;
 	unsigned int		prev_cached_raw_freq;
 
+#if defined(CONFIG_MACH_MT6768) && defined(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && \
+	defined(CONFIG_NONLINEAR_FREQ_CTL)
+	/* Callback-only resolution cache, protected by update_lock. */
+	struct cpufreq_frequency_table *resolved_table;
+	unsigned int		resolved_raw_freq;
+	unsigned int		resolved_min;
+	unsigned int		resolved_max;
+	unsigned int		resolved_freq;
+#endif
+
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct			irq_work irq_work;
 	struct			kthread_work work;
@@ -82,11 +92,9 @@ static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
 
 /************************ Governor internals ***********************/
 
-static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
+/* Caller holds update_lock, including when clearing failed-registration state. */
+static void sugov_update_rate_limit_us_locked(struct sugov_policy *sg_policy)
 {
-	unsigned long flags;
-
-	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	/*
 	 * Cast rate_limit_us before multiplication to force 64-bit arithmetic.
 	 * Otherwise, on 32-bit platforms, both operands are converted to
@@ -100,7 +108,24 @@ static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
 		      READ_ONCE(sg_policy->tunables->down_rate_limit_us)) * NSEC_PER_USEC;
 	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
 					 sg_policy->down_rate_delay_ns);
+}
+
+static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+	sugov_update_rate_limit_us_locked(sg_policy);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+}
+
+/* Caller holds update_lock, or the update-util hooks are quiescent. */
+static void sugov_invalidate_freq_cache(struct sugov_policy *sg_policy)
+{
+#if defined(CONFIG_MACH_MT6768) && defined(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && \
+	defined(CONFIG_NONLINEAR_FREQ_CTL)
+	sg_policy->resolved_freq = 0;
+#endif
 }
 
 static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
@@ -125,9 +150,11 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 	if (!cpufreq_this_cpu_can_update(sg_policy->policy))
 		return false;
 
-	if (unlikely(READ_ONCE(sg_policy->limits_changed))) {
-		WRITE_ONCE(sg_policy->limits_changed, false);
+	/* Do not erase a new limits notification racing with consumption. */
+	if (unlikely(READ_ONCE(sg_policy->limits_changed)) &&
+	    xchg(&sg_policy->limits_changed, false)) {
 		sg_policy->need_freq_update = true;
+		sugov_invalidate_freq_cache(sg_policy);
 
 		/*
 		 * The above limits_changed update must occur before the reads
@@ -177,19 +204,82 @@ static bool sugov_up_down_rate_limit(struct sugov_policy *sg_policy, u64 time,
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 				   unsigned int next_freq)
 {
-	if (sg_policy->next_freq == next_freq)
+	/* Zero means the current policy interval has no usable frequency. */
+	if (!next_freq) {
+		/* No legal submission: consume this notification, not every tick. */
+		sg_policy->need_freq_update = false;
+		return false;
+	}
+
+	if (!sg_policy->need_freq_update && sg_policy->next_freq == next_freq)
 		return false;
 
-	if (sugov_up_down_rate_limit(sg_policy, time, next_freq)) {
+	if (!sg_policy->need_freq_update &&
+	    sugov_up_down_rate_limit(sg_policy, time, next_freq)) {
 		/* Restore cached freq as next_freq is not changed */
 		sg_policy->cached_raw_freq = sg_policy->prev_cached_raw_freq;
 		return false;
 	}
 
+	/* A forced same-frequency update must also be submitted, exactly once. */
+	sg_policy->need_freq_update = false;
 	sg_policy->next_freq = next_freq;
 	sg_policy->last_freq_update_time = time;
 
 	return true;
+}
+
+/*
+ * Resolve inside the effective interval, not just the hardware table.  The
+ * core resolver may only clamp for .target drivers; a subsequent RELATION_L
+ * vendor lookup can otherwise round a non-OPP maximum upward.  Prefer the
+ * usual ceiling, falling back to the highest in-range OPP at the upper bound.
+ * A zero result means no intersection: never submit an out-of-range fallback.
+ */
+static unsigned int sugov_resolve_freq(struct sugov_policy *sg_policy,
+				      unsigned int target_freq)
+{
+	struct cpufreq_policy *policy = sg_policy->policy;
+	struct cpufreq_frequency_table *pos;
+	unsigned int min_freq = READ_ONCE(policy->min);
+	unsigned int max_freq = READ_ONCE(policy->max);
+	unsigned int above = UINT_MAX, below = 0, freq;
+
+	if (min_freq > max_freq)
+		return 0;
+
+	target_freq = clamp_val(target_freq, min_freq, max_freq);
+	if (!policy->freq_table) {
+#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
+		/* Direct firmware submission requires a known, exact OPP. */
+		return 0;
+#else
+		freq = cpufreq_driver_resolve_freq(policy, target_freq);
+		return freq >= min_freq && freq <= max_freq ? freq : 0;
+#endif
+	}
+
+	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+		freq = pos->frequency;
+		if (!freq || freq < min_freq || freq > max_freq)
+			continue;
+		if (freq >= target_freq)
+			above = min(above, freq);
+		else
+			below = max(below, freq);
+	}
+
+	freq = above == UINT_MAX ? below : above;
+	/* Refresh generic target_index caches for the exact final OPP too. */
+	if (freq && cpufreq_driver_resolve_freq(policy, freq) != freq)
+		return 0;
+#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
+	/* Refuse mismatched tables instead of letting firmware round it again. */
+	if (freq && mt_cpufreq_find_close_freq(
+			arch_cpu_cluster_id(policy->cpu), freq) != freq)
+		return 0;
+#endif
+	return freq;
 }
 
 #ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
@@ -267,18 +357,16 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	freq = clamp_val(freq, policy->min, policy->max);
 #endif
 
-	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
+	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update &&
+	    sg_policy->next_freq >= READ_ONCE(policy->min) &&
+	    sg_policy->next_freq <= READ_ONCE(policy->max) &&
+	    sg_policy->next_freq)
 		return sg_policy->next_freq;
 
-	sg_policy->need_freq_update = false;
 	sg_policy->prev_cached_raw_freq = sg_policy->cached_raw_freq;
 	sg_policy->cached_raw_freq = freq;
 
-#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
-	return freq;
-#else
-	return cpufreq_driver_resolve_freq(policy, freq);
-#endif
+	return sugov_resolve_freq(sg_policy, freq);
 }
 #endif
 
@@ -561,10 +649,10 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 {
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
-/*#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT */
 	struct cpufreq_policy *policy = sg_policy->policy;
-/*#endif */
+#ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
 	int cid = arch_cpu_cluster_id(policy->cpu);
+#endif
 	unsigned long util, max;
 	unsigned int next_f;
 	bool busy;
@@ -587,12 +675,16 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	max = sg_cpu->max;
 	util = sugov_iowait_apply(sg_cpu, time, util, max);
 	next_f = get_next_freq(sg_policy, util, max);
+	if (!next_f) {
+		sugov_update_next_freq(sg_policy, time, 0);
+		goto unlock;
+	}
 	/*
 	 * Do not reduce the frequency if the CPU has not been idle
 	 * recently, as the reduction is likely to be premature then.
 	 */
 	if (busy && next_f < sg_policy->next_freq) {
-		next_f = sg_policy->next_freq;
+		next_f = sugov_resolve_freq(sg_policy, sg_policy->next_freq);
 
 		/* Restore cached freq as next_freq has changed */
 		sg_policy->cached_raw_freq = sg_policy->prev_cached_raw_freq;
@@ -604,7 +696,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 		policy->cur = next_f;
 	}
 #else
-	if (sg_policy->policy->fast_switch_enabled)
+	if (policy->fast_switch_enabled)
 		sugov_fast_switch(sg_policy, time, next_f);
 	else
 		sugov_deferred_update(sg_policy, time, next_f);
@@ -659,9 +751,8 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 		next_f = sugov_next_freq_shared(sg_cpu, time);
 
 #ifdef CONFIG_MTK_TINYSYS_SSPM_SUPPORT
-		/* Compare and submit the same resolved OPP. */
+		/* get_next_freq() returns the exact, policy-bounded OPP. */
 		cid = arch_cpu_cluster_id(sg_policy->policy->cpu);
-		next_f = mt_cpufreq_find_close_freq(cid, next_f);
 		if (sugov_update_next_freq(sg_policy, time, next_f))
 			mt_cpufreq_set_by_wfi_load_cluster(cid, next_f);
 #else
@@ -678,7 +769,7 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 static void sugov_work(struct kthread_work *work)
 {
 	struct sugov_policy *sg_policy = container_of(work, struct sugov_policy, work);
-	unsigned int freq;
+	unsigned int freq, resolved;
 	unsigned long flags;
 
 	/*
@@ -697,7 +788,14 @@ static void sugov_work(struct kthread_work *work)
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 
 	mutex_lock(&sg_policy->work_lock);
-	__cpufreq_driver_target(sg_policy->policy, freq, CPUFREQ_RELATION_L);
+	/* Limits may have changed while this request waited for the worker. */
+	resolved = sugov_resolve_freq(sg_policy, freq);
+	if (resolved)
+		__cpufreq_driver_target(sg_policy->policy, resolved,
+				       CPUFREQ_RELATION_L);
+	/* Reconcile staged accounting on the next eligible scheduler hook. */
+	if (resolved != freq)
+		WRITE_ONCE(sg_policy->limits_changed, true);
 	mutex_unlock(&sg_policy->work_lock);
 }
 
@@ -808,6 +906,18 @@ static void sugov_ext_release(struct kobject *kobj)
 	kfree(ext);
 }
 
+static void sugov_ext_reset_rate_limits(struct sugov_policy *sg_policy)
+{
+	unsigned long flags;
+
+	/* All published extension callbacks must have drained before this reset. */
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+	sg_policy->ext_up_set = false;
+	sg_policy->ext_down_set = false;
+	sugov_update_rate_limit_us_locked(sg_policy);
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+}
+
 static struct kobj_type sugov_ext_ktype = {
 	.sysfs_ops = &kobj_sysfs_ops,
 	.release = sugov_ext_release,
@@ -853,6 +963,8 @@ static int sugov_ext_register(struct sugov_policy *sg_policy,
 	return 0;
 
 err_remove:
+	/* The first file may have been written before the second create failed. */
+	sugov_ext_reset_rate_limits(sg_policy);
 	sg_policy->ext = NULL;
 	kobject_del(&ext->kobj);
 	kobject_put(&ext->kobj);
@@ -1169,6 +1281,7 @@ static int sugov_start(struct cpufreq_policy *policy)
 	sg_policy->need_freq_update		= false;
 	sg_policy->cached_raw_freq		= 0;
 	sg_policy->prev_cached_raw_freq		= 0;
+	sugov_invalidate_freq_cache(sg_policy);
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
@@ -1206,6 +1319,7 @@ static void sugov_stop(struct cpufreq_policy *policy)
 		irq_work_sync(&sg_policy->irq_work);
 		kthread_cancel_work_sync(&sg_policy->work);
 	}
+	sugov_invalidate_freq_cache(sg_policy);
 }
 
 static void sugov_limits(struct cpufreq_policy *policy)

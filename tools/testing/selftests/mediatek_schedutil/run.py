@@ -15,12 +15,15 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 HELPERS = (
-    'sugov_update_rate_limit_us', 'sugov_should_update_freq',
+    'sugov_update_rate_limit_us_locked',
+    'sugov_update_rate_limit_us', 'sugov_invalidate_freq_cache', 'sugov_should_update_freq',
     'sugov_up_down_rate_limit', 'sugov_update_next_freq',
     'sugov_ext_up_rate_limit_us_show', 'sugov_ext_up_rate_limit_us_store',
     'sugov_ext_down_rate_limit_us_show', 'sugov_ext_down_rate_limit_us_store',
     'up_rate_limit_us_show', 'down_rate_limit_us_show',
     'up_rate_limit_us_store', 'down_rate_limit_us_store',
+    'sugov_resolve_freq', 'sugov_ext_release',
+    'sugov_ext_reset_rate_limits', 'sugov_ext_register', 'sugov_ext_unregister',
 )
 
 
@@ -34,7 +37,8 @@ def lexical_code(source):
 def function(source, name):
     code = lexical_code(source)
     pattern = r'^(?:[A-Za-z_]\w*[ \t*]+)*' + re.escape(name) + r'\s*\('
-    match = re.search(pattern, code, re.M)
+    match = next((m for m in re.finditer(pattern, code, re.M)
+                  if ';' not in code[m.end():code.index('{', m.end())]), None)
     if not match:
         raise AssertionError('function not found: ' + name)
     start = match.start()
@@ -80,16 +84,18 @@ def source_evidence(source, output):
     shared = bodies['sugov_update_shared']
     assert shared.index('raw_spin_lock(') < shared.index('sugov_should_update_freq(')
     assert shared.index('sugov_update_next_freq(') < shared.index('raw_spin_unlock(')
-    assert 'mt_cpufreq_find_close_freq(cid, next_f)' in shared
+    assert 'mt_cpufreq_find_close_freq(cid, next_f)' not in shared
     assert shared.count('mt_cpufreq_set_by_wfi_load_cluster(') == 1
-    for name in ('sugov_update_rate_limit_us',) + HELPERS[4:8]:
+    for name in ('sugov_update_rate_limit_us', 'sugov_ext_reset_rate_limits',
+                 'sugov_ext_up_rate_limit_us_show', 'sugov_ext_up_rate_limit_us_store',
+                 'sugov_ext_down_rate_limit_us_show', 'sugov_ext_down_rate_limit_us_store'):
         body = bodies[name]
         assert 'raw_spin_lock_irqsave(' in body
         assert 'raw_spin_unlock_irqrestore(' in body
     for direction in ('up', 'down'):
         field = 'tunables->' + direction + '_rate_limit_us'
         assert 'READ_ONCE(sg_policy->' + field + ')' in bodies[
-            'sugov_update_rate_limit_us']
+            'sugov_update_rate_limit_us_locked']
         assert 'READ_ONCE(sg_policy->' + field + ')' in bodies[
             'sugov_ext_' + direction + '_rate_limit_us_show']
         assert 'READ_ONCE(' + field + ')' in bodies[direction + '_rate_limit_us_show']
@@ -99,6 +105,23 @@ def source_evidence(source, output):
     assert not re.search(r'ext_(?:up|down)_set\s*=', registration)
     assert 'kzalloc(' in bodies['sugov_policy_alloc']
     assert registration.count('sysfs_attr_init(') == 2
+    assert registration.index('sysfs_remove_file(') < registration.index(
+        'sugov_ext_reset_rate_limits(')
+    commit = bodies['sugov_update_next_freq']
+    assert commit.index('if (!next_freq)') < commit.index('need_freq_update = false')
+    assert 'xchg(&sg_policy->limits_changed, false)' in bodies['sugov_should_update_freq']
+    assert 'need_freq_update = false' not in function(source, 'get_next_freq')[1]
+    plus = record('kernel/sched/cpufreq_schedutil_plus.c', 'get_next_freq')
+    assert 'need_freq_update = false' not in plus
+    assert 'sugov_resolve_freq(' in plus
+    for name in ('sugov_start', 'sugov_stop'):
+        record('kernel/sched/cpufreq_schedutil.c', name)
+    start = function(source, 'sugov_start')[1]
+    stop = function(source, 'sugov_stop')[1]
+    assert start.index('sugov_invalidate_freq_cache(') < start.index('cpufreq_add_update_util_hook(')
+    assert stop.index('synchronize_sched(') < stop.index('sugov_invalidate_freq_cache(')
+    assert 'resolved_freq' not in function(source, 'sugov_resolve_freq')[1]
+    assert 'sugov_invalidate_freq_cache(' in bodies['sugov_should_update_freq']
     removal = bodies['sugov_ext_unregister']
     assert removal.rindex('sysfs_remove_file(') < removal.index('ext->sg_policy = NULL')
     assert removal.index('ext->sg_policy = NULL') < removal.index('kobject_put(')
@@ -138,31 +161,70 @@ def run_suite(output, compiler):
     helpers = output / 'sugov_helpers.h'
     helpers.write_text('/* Extracted at test time; do not track this file. */\n' +
                        '\n'.join(function(source, name)[1] for name in HELPERS))
-    binary = output / 'schedutil_native'
-    command = shlex.split(compiler) + [
+    driver = ROOT / 'drivers/misc/mediatek/base/power/cpufreq_v1/src/v2'
+    (output / 'vendor_helpers.h').write_text(
+        function((driver / 'mtk_cpufreq_main.c').read_text(), '_search_available_freq_idx')[1] +
+        function((driver / 'mtk_cpufreq_api.c').read_text(), 'mt_cpufreq_find_close_freq')[1])
+    (output / 'vendor_submit.h').write_text(function(
+        (driver / 'mtk_cpufreq_api.c').read_text(), 'mt_cpufreq_set_by_wfi_load_cluster')[1])
+    core = ROOT / 'include/linux/cpufreq.h'
+    (output / 'core_helpers.h').write_text(''.join(function(core.read_text(), name)[1]
+        for name in ('cpufreq_table_find_index_al', 'cpufreq_table_find_index_dl',
+                     'cpufreq_table_find_index_l')) + function(
+            (ROOT / 'drivers/cpufreq/cpufreq.c').read_text(), 'cpufreq_driver_resolve_freq')[1])
+    base_command = shlex.split(compiler) + [
         '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-        '-Wno-unused-parameter', '-UNDEBUG', '-fsanitize=address,undefined',
+        '-Wno-unused-parameter', '-Wno-unused-function', '-UNDEBUG', '-fsanitize=address,undefined',
         '-fno-sanitize-recover=all', '-fno-omit-frame-pointer', '-pthread',
-        '-I' + str(HERE), '-I' + str(output), str(HERE / 'native_test.c'),
-        '-o', str(binary),
+        '-I' + str(HERE), '-I' + str(output),
     ]
-    (output / 'compile-command.txt').write_text(
-        ' '.join(shlex.quote(arg) for arg in command) + '\n')
-    result = subprocess.run(command, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, universal_newlines=True)
-    (output / 'compile.log').write_text(result.stdout)
-    print(result.stdout, end='')
-    if result.returncode:
-        return result.returncode
     env = os.environ.copy()
     env.setdefault('ASAN_OPTIONS', 'halt_on_error=1')
     env.setdefault('UBSAN_OPTIONS', 'halt_on_error=1:print_stacktrace=1')
-    result = subprocess.run([str(binary)], env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, universal_newlines=True)
-    (output / 'native-asan-ubsan.log').write_text(
-        result.stdout + 'exit={}\n'.format(result.returncode))
-    print(result.stdout, end='')
-    return result.returncode
+
+    def native(name, filename, definitions):
+        binary = output / name
+        command = base_command + definitions + [str(HERE / filename), '-o', str(binary)]
+        (output / (name + '-compile-command.txt')).write_text(
+            ' '.join(shlex.quote(arg) for arg in command) + '\n')
+        result = subprocess.run(command, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True)
+        (output / (name + '-compile.log')).write_text(result.stdout)
+        print(result.stdout, end='')
+        if result.returncode:
+            return result.returncode
+        result = subprocess.run([str(binary)], env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, universal_newlines=True,
+                                timeout=90)
+        (output / (name + '-asan-ubsan.log')).write_text(
+            result.stdout + 'exit={}\n'.format(result.returncode))
+        print(name + ': ' + result.stdout, end='')
+        return result.returncode
+
+    for sspm in (False, True):
+        definitions = ['-DCONFIG_HYBRID_CPU_DVFS', '-DCONFIG_MACH_MT6768']
+        if sspm:
+            definitions += ['-DCONFIG_MTK_TINYSYS_SSPM_SUPPORT']
+        suffix = '-sspm' if sspm else '-generic'
+        ret = native('rates-lifecycle' + suffix, 'native_test.c', definitions)
+        if ret:
+            return ret
+        for nonlinear in (False, True):
+            freq_source = (ROOT / 'kernel/sched/cpufreq_schedutil_plus.c').read_text() if nonlinear else source
+            pipeline = '#ifndef CONFIG_MTK_TINYSYS_SSPM_SUPPORT\n' + ''.join(
+                function(source, n)[1] for n in ('sugov_fast_switch', 'sugov_deferred_update')) + '#endif\n'
+            pipeline += function(freq_source, 'get_next_freq')[1]
+            pipeline += ''.join(function(source, n)[1] for n in (
+                'sugov_update_single', 'sugov_next_freq_shared', 'sugov_update_shared',
+                'sugov_work', 'sugov_start', 'sugov_stop'))
+            (output / 'pipeline_helpers.h').write_text(pipeline)
+            name = 'pipeline-' + ('nonlinear' if nonlinear else 'linear') + suffix
+            (output / (name + '-helpers.h')).write_text(pipeline)
+            ret = native(name, 'pipeline_test.c', definitions + (
+                ['-DCONFIG_NONLINEAR_FREQ_CTL'] if nonlinear else []))
+            if ret:
+                return ret
+    return 0
 
 
 def main():
@@ -189,6 +251,6 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (AssertionError, OSError, ValueError) as error:
+    except (AssertionError, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print('FAIL: ' + str(error), file=sys.stderr)
         sys.exit(1)
