@@ -86,7 +86,6 @@ module_param(xgf_spid_ck_period, int, 0644);
 module_param(xgf_sp_name_id, int, 0644);
 module_param(xgf_uboost, int, 0644);
 module_param(xgf_stddev_multi, int, 0644);
-module_param(xgf_cfg_spid, int, 0644);
 
 HLIST_HEAD(xgf_renders);
 HLIST_HEAD(xgf_hw_events);
@@ -407,6 +406,7 @@ static ssize_t xgf_spid_list_show(struct kobject *kobj,
 	int pos = 0;
 	int length;
 
+	xgf_lock(__func__);
 	length = scnprintf(temp + pos, FPSGO_SYSFS_MAX_BUFF_SIZE - pos,
 		"%s\t%s\t%s\n",
 		"process_name",
@@ -445,6 +445,7 @@ static ssize_t xgf_spid_list_show(struct kobject *kobj,
 		pos += length;
 	}
 
+	xgf_unlock(__func__);
 	return scnprintf(buf, PAGE_SIZE, "%s", temp);
 }
 
@@ -452,7 +453,7 @@ static ssize_t xgf_spid_list_store(struct kobject *kobj,
 	struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	char acBuffer[FPSGO_SYSFS_MAX_BUFF_SIZE];
-	int ret = count;
+	int ret = -EINVAL;
 	char proc_name[16], thrd_name[16];
 	int action;
 
@@ -463,8 +464,9 @@ static ssize_t xgf_spid_list_store(struct kobject *kobj,
 				proc_name, thrd_name, &action) != 3)
 				goto err;
 
-			if (set_xgf_spid_list(proc_name, thrd_name, action))
-				goto err;
+			ret = set_xgf_spid_list(proc_name, thrd_name, action);
+			if (!ret)
+				ret = count;
 		}
 	}
 
@@ -487,6 +489,73 @@ static void xgf_reset_wspid_list(void)
 		xgf_wspid_list_length--;
 	}
 }
+
+static int xgf_set_cfg_spid(int value)
+{
+	if (value < 0 || value > 1)
+		return -EINVAL;
+	xgf_lock(__func__);
+	if (value != xgf_cfg_spid) {
+		xgf_reset_wspid_list();
+		xgf_cfg_spid = value;
+		last_update2spid_ts = 0;
+	}
+	xgf_unlock(__func__);
+	return 0;
+}
+
+static int xgf_param_set_cfg_spid(const char *val, const struct kernel_param *kp)
+{
+	struct kernel_param tmp = *kp;
+	int value, ret;
+
+	tmp.arg = &value;
+	ret = param_set_int(val, &tmp);
+	return ret ? ret : xgf_set_cfg_spid(value);
+}
+
+static int xgf_param_get_cfg_spid(char *buf, const struct kernel_param *kp)
+{
+	int ret;
+
+	xgf_lock(__func__);
+	ret = param_get_int(buf, kp);
+	xgf_unlock(__func__);
+	return ret;
+}
+
+static const struct kernel_param_ops xgf_cfg_spid_ops = {
+	.set = xgf_param_set_cfg_spid,
+	.get = xgf_param_get_cfg_spid,
+};
+module_param_cb(xgf_cfg_spid, &xgf_cfg_spid_ops, &xgf_cfg_spid, 0644);
+
+/* Native 0/1 configuration switch, not the process/thread/action list ABI. */
+static ssize_t xgf_cfg_spid_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	int value;
+
+	xgf_lock(__func__);
+	value = xgf_cfg_spid;
+	xgf_unlock(__func__);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", value);
+}
+
+static ssize_t xgf_cfg_spid_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	int value, ret;
+
+	if (!count || count >= FPSGO_SYSFS_MAX_BUFF_SIZE)
+		return -EINVAL;
+	ret = kstrtoint(buf, 0, &value);
+	if (ret)
+		return ret;
+	ret = xgf_set_cfg_spid(value);
+	return ret ? ret : count;
+}
+static KOBJ_ATTR_RW(xgf_cfg_spid);
 
 static void xgf_render_reset_wspid_list(struct xgf_render *render)
 {
@@ -2646,16 +2715,6 @@ static void xgf_sched_switch_tracer(void *ignore,
 	xgf_buffer_update(c_wake_cpu, SCHED_SWITCH, prev_pid, skip, ts);
 }
 
-static void xgf_sched_waking_tracer(void *ignore, struct task_struct *p)
-{ }
-
-static void xgf_hrtimer_expire_entry_tracer(void *ignore,
-	struct hrtimer *hrtimer, ktime_t *now)
-{ }
-
-static void xgf_hrtimer_expire_exit_tracer(void *ignore, struct hrtimer *hrtimer)
-{ }
-
 struct tracepoints_table {
 	const char *name;
 	void *func;
@@ -2674,9 +2733,6 @@ static struct tracepoints_table xgf_tracepoints[] = {
 	{.name = "sched_wakeup", .func = xgf_sched_wakeup_tracer},
 	{.name = "sched_wakeup_new", .func = xgf_sched_wakeup_new_tracer},
 	{.name = "sched_switch", .func = xgf_sched_switch_tracer},
-	{.name = "sched_waking", .func = xgf_sched_waking_tracer},
-	{.name = "hrtimer_expire_entry", .func = xgf_hrtimer_expire_entry_tracer},
-	{.name = "hrtimer_expire_exit", .func = xgf_hrtimer_expire_exit_tracer},
 };
 
 #define FOR_EACH_INTEREST_MAX \
@@ -2800,6 +2856,7 @@ int __init init_xgf(void)
 	if (!fpsgo_sysfs_create_dir(NULL, "xgf", &xgf_kobj)) {
 		fpsgo_sysfs_create_file(xgf_kobj, &kobj_attr_deplist);
 		fpsgo_sysfs_create_file(xgf_kobj, &kobj_attr_xgf_spid_list);
+		fpsgo_sysfs_create_file(xgf_kobj, &kobj_attr_xgf_cfg_spid);
 	}
 
 	return 0;

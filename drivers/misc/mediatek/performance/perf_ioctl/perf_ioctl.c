@@ -4,6 +4,8 @@
  * Frame transport adapted for the Selene FPSGO development port.
  */
 #include <linux/compat.h>
+#include <linux/ktime.h>
+#include <mt-plat/fpsgo_activity.h>
 #include "perf_ioctl.h"
 
 void (*fpsgo_notify_qudeq_fp)(int qudeq, unsigned int startend,
@@ -75,6 +77,16 @@ static long device_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		msg.tid = pid;
 		msg.value1 = fps;
 		return copy_to_user(user, &msg, sizeof(msg)) ? -EFAULT : 0;
+	case FPSGO_GET_FSTB_ACTIVE:
+		/* Native libperfctl: lookback in us at +8, activity result at +0. */
+		if (msg.frame_time > S64_MAX)
+			return -EINVAL;
+		msg.tid = fpsgo_fstb_is_active_at(ktime_to_us(ktime_get()),
+						msg.frame_time);
+		return copy_to_user(user, &msg, sizeof(msg)) ? -EFAULT : 0;
+	case FPSGO_WAIT_FSTB_ACTIVE:
+		/* Native producer ignores payload output and waits for a render edge. */
+		return fpsgo_fstb_wait_active();
 	case FPSGO_TOUCH:
 	case FPSGO_GET_CMD:
 	case FPSGO_GBE_GET_CMD:

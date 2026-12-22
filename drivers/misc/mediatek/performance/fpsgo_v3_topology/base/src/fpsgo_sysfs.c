@@ -15,7 +15,7 @@ int fpsgo_sysfs_create_dir(struct kobject *parent,
 {
 	struct kobject *psKobj = NULL;
 
-	if (name == NULL || ppsKobj == NULL) {
+	if (name == NULL || ppsKobj == NULL || (!parent && !fpsgo_kobj)) {
 		FPSGO_LOGE("Failed to create sysfs directory %p %p\n",
 				name, ppsKobj);
 		return -1;
@@ -44,8 +44,8 @@ void fpsgo_sysfs_remove_dir(struct kobject **ppsKobj)
 void fpsgo_sysfs_create_file(struct kobject *parent,
 		struct kobj_attribute *kobj_attr)
 {
-	if (kobj_attr == NULL) {
-		FPSGO_LOGE("Failed to create '%s' sysfs file kobj_attr=NULL\n");
+	if (kobj_attr == NULL || (!parent && !fpsgo_kobj)) {
+		FPSGO_LOGE("Failed to create sysfs file: missing attribute or root\n");
 		return;
 	}
 
@@ -66,15 +66,16 @@ void fpsgo_sysfs_remove_file(struct kobject *parent,
 	sysfs_remove_file(parent, &(kobj_attr->attr));
 }
 // --------------------------------------------------
-void fpsgo_sysfs_init(void)
+int fpsgo_sysfs_init(void)
 {
 	fpsgo_kobj = kobject_create_and_add(FPSGO_SYSFS_DIR_NAME,
 			kernel_kobj);
 	if (!fpsgo_kobj) {
 		FPSGO_LOGE("Failed to create '%s' sysfs root directory\n",
 				FPSGO_SYSFS_DIR_NAME);
+		return -ENOMEM;
 	}
-
+	return 0;
 }
 // --------------------------------------------------
 void fpsgo_sysfs_exit(void)

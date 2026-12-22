@@ -863,7 +863,11 @@ static int __init fpsgo_init(void)
 	ret = fpsgo_native_init();
 	if (ret)
 		return ret;
-	fpsgo_sysfs_init();
+	ret = fpsgo_sysfs_init();
+	if (ret) {
+		fpsgo_native_exit();
+		return ret;
+	}
 
 	g_psNotifyWorkQueue =
 		alloc_ordered_workqueue("%s", WQ_MEM_RECLAIM | WQ_HIGHPRI, "fpsgo_notifier_wq");
@@ -880,10 +884,12 @@ static int __init fpsgo_init(void)
 	gpu_boost_enable_perf = gpu_boost_enable_camera = -1;
 
 	init_fpsgo_common();
-	ret = fbt_cpu_init();
+	ret = mtk_fstb_init();
 	if (ret)
 		goto fail_fbt;
-	mtk_fstb_init();
+	ret = fbt_cpu_init();
+	if (ret)
+		goto fail_fstb;
 	fpsgo_composer_init();
 	fpsgo_uboost_init();
 
@@ -891,7 +897,7 @@ static int __init fpsgo_init(void)
 	fpsgo_switch_enable(0);
 
 #ifdef CONFIG_CPU_FREQ_GOV_SCHEDUTIL
-	cpufreq_notifier_fp = fpsgo_notify_cpufreq;
+	WRITE_ONCE(cpufreq_notifier_fp, fpsgo_notify_cpufreq);
 #endif
 
 	fpsgo_notify_vsync_fp = fpsgo_notify_vsync;
@@ -916,6 +922,8 @@ static int __init fpsgo_init(void)
 
 	return 0;
 
+fail_fstb:
+	mtk_fstb_exit();
 fail_fbt:
 	destroy_workqueue(g_psNotifyWorkQueue);
 	g_psNotifyWorkQueue = NULL;

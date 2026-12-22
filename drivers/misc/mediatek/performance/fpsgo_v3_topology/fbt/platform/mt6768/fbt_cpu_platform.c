@@ -9,11 +9,10 @@
 #include <fpsgo_common.h>
 #include <linux/pm_qos.h>
 #include <linux/cpumask.h>
+#include <linux/topology.h>
 #include <linux/soc/mediatek/mtk-pm-qos.h>
 
 static struct mtk_pm_qos_request dram_req;
-static struct cpumask mask[FPSGO_PREFER_TOTAL];
-static int mask_done;
 
 void fbt_notify_CM_limit(int reach_limit)
 {
@@ -93,20 +92,21 @@ void fbt_set_per_task_min_cap(const void *owner, int pid, unsigned int base_blc)
 
 static int generate_cpu_mask(unsigned int prefer_type, struct cpumask *cpu_mask)
 {
-	if (prefer_type == FPSGO_PREFER_LITTLE) {
-		cpumask_setall(cpu_mask);
-		cpumask_clear_cpu(6, cpu_mask);
-		cpumask_clear_cpu(7, cpu_mask);
-	} else if (prefer_type == FPSGO_PREFER_NONE)
-		cpumask_setall(cpu_mask);
-	else if (prefer_type == FPSGO_PREFER_BIG) {
-		cpumask_clear(cpu_mask);
-		cpumask_set_cpu(6, cpu_mask);
-		cpumask_set_cpu(7, cpu_mask);
-	} else
-		return -1;
+	int cpu, cluster;
 
-	mask_done = 1;
+	if (prefer_type >= FPSGO_PREFER_TOTAL)
+		return -EINVAL;
+	cpumask_clear(cpu_mask);
+	for_each_possible_cpu(cpu) {
+		cluster = arch_cpu_cluster_id(cpu);
+		if (prefer_type == FPSGO_PREFER_NONE ||
+		    (prefer_type == FPSGO_PREFER_BIG && cluster == 1) ||
+		    ((prefer_type == FPSGO_PREFER_LITTLE ||
+		      prefer_type == FPSGO_PREFER_L_M) && cluster == 0))
+			cpumask_set_cpu(cpu, cpu_mask);
+	}
+	if (cpumask_empty(cpu_mask))
+		return -ENODEV;
 
 	return 0;
 }
@@ -114,15 +114,13 @@ static int generate_cpu_mask(unsigned int prefer_type, struct cpumask *cpu_mask)
 void fbt_set_affinity(pid_t pid, unsigned int prefer_type)
 {
 	long ret;
+	struct cpumask mask;
 
-	if (!mask_done) {
-		generate_cpu_mask(FPSGO_PREFER_LITTLE,
-					&mask[FPSGO_PREFER_LITTLE]);
-		generate_cpu_mask(FPSGO_PREFER_NONE, &mask[FPSGO_PREFER_NONE]);
-		generate_cpu_mask(FPSGO_PREFER_BIG, &mask[FPSGO_PREFER_BIG]);
-	}
+	ret = generate_cpu_mask(prefer_type, &mask);
+	if (ret)
+		return;
 
-	ret = sched_setaffinity(pid, &mask[prefer_type]);
+	ret = sched_setaffinity(pid, &mask);
 	if (ret != 0) {
 		fpsgo_systrace_c_fbt(pid, 0, ret, "setaffinity fail");
 		fpsgo_systrace_c_fbt(pid, 0, 0, "setaffinity fail");

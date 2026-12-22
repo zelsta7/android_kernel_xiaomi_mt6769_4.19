@@ -103,11 +103,13 @@ static inline void fpsgo_sugov_notify(int cluster, unsigned int freq) { }
 
 /************************ Governor internals ***********************/
 
-static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
+static void sugov_update_rate_limit_us_locked(struct sugov_policy *sg_policy)
 {
-	unsigned long flags;
+#ifdef CONFIG_MTK_FPSGO_V3
+	int up = READ_ONCE(fpsgo_up_rate_ns);
+	int down = READ_ONCE(fpsgo_down_rate_ns);
+#endif
 
-	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	/*
 	 * Cast rate_limit_us before multiplication to force 64-bit arithmetic.
 	 * Otherwise, on 32-bit platforms, both operands are converted to
@@ -120,15 +122,23 @@ static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
 		(s64)(sg_policy->ext_down_set ? sg_policy->ext_down_rate_limit_us :
 		      sg_policy->tunables->down_rate_limit_us) * NSEC_PER_USEC;
 #ifdef CONFIG_MTK_FPSGO_V3
-	if (READ_ONCE(fpsgo_up_rate_ns) >= 0)
+	if (up >= 0)
 		sg_policy->up_rate_delay_ns = min_t(s64,
-			sg_policy->up_rate_delay_ns, READ_ONCE(fpsgo_up_rate_ns));
-	if (READ_ONCE(fpsgo_down_rate_ns) >= 0)
+			sg_policy->up_rate_delay_ns, up);
+	if (down >= 0)
 		sg_policy->down_rate_delay_ns = min_t(s64,
-			sg_policy->down_rate_delay_ns, READ_ONCE(fpsgo_down_rate_ns));
+			sg_policy->down_rate_delay_ns, down);
 #endif
 	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
 					 sg_policy->down_rate_delay_ns);
+}
+
+static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+	sugov_update_rate_limit_us_locked(sg_policy);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 }
 
@@ -816,8 +826,8 @@ static ssize_t sugov_ext_up_rate_limit_us_store(struct kobject *kobj,
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	sg_policy->ext_up_rate_limit_us = rate_limit_us;
 	sg_policy->ext_up_set = true;
+	sugov_update_rate_limit_us_locked(sg_policy);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
-	sugov_update_rate_limit_us(sg_policy);
 
 	return count;
 }
@@ -851,8 +861,8 @@ static ssize_t sugov_ext_down_rate_limit_us_store(struct kobject *kobj,
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	sg_policy->ext_down_rate_limit_us = rate_limit_us;
 	sg_policy->ext_down_set = true;
+	sugov_update_rate_limit_us_locked(sg_policy);
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
-	sugov_update_rate_limit_us(sg_policy);
 
 	return count;
 }

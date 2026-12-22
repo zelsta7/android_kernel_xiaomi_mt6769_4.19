@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/string.h>
@@ -29,6 +30,10 @@
 
 #include "mtk_perfmgr_internal.h"
 
+#ifdef CONFIG_MTK_FPSGO_V3
+#include <mt-plat/fpsgo_activity.h>
+#endif
+
 #define CLUSTER_MAX		10
 #define TOUCH_TIMEOUT_MS	100
 #define TOUCH_DEFAULT_OPP	2
@@ -41,6 +46,9 @@
 #define TOUCH_DOWN		1
 
 static DEFINE_MUTEX(boost_lock);
+/* Nest inside boost_lock; input callbacks must not take the mutex. */
+static DEFINE_SPINLOCK(touch_event_lock);
+static bool touch_pending;
 static struct workqueue_struct *touch_wq;
 static struct hrtimer touch_timer;
 static struct work_struct touch_boost_work;
@@ -58,11 +66,17 @@ static int boost_up;
 static int boost_down = 1;
 static int force_stop_boost;
 static int touch_boost_opp = TOUCH_DEFAULT_OPP;
+/* FSTB render-activity lookback in us; compatibility-only without FPSGO. */
 static int active_time = ACTIVE_TIME_DEFAULT_US;
+#ifdef CONFIG_MTK_FPSGO_V3
+/* MT6769 native usrtch contract; milliseconds, separate from active_time us. */
+static int time_to_last_touch = 600000;
+static DEFINE_SPINLOCK(fstb_touch_lock);
+static ktime_t last_touch_time;
+#endif
 static unsigned int boost_duration = TOUCH_TIMEOUT_MS;
 static bool boost_active;
 static ktime_t boost_deadline;
-static unsigned int boost_gen;
 
 static int tb_copy_int(const char __user *ubuf, size_t cnt, int *value)
 {
@@ -134,7 +148,6 @@ static void touch_timeout_work_fn(struct work_struct *work)
 {
 	mutex_lock(&boost_lock);
 	if (boost_active && !ktime_before(ktime_get(), boost_deadline)) {
-		boost_gen++;
 		tb_release_locked();
 	}
 	mutex_unlock(&boost_lock);
@@ -150,10 +163,15 @@ static enum hrtimer_restart touch_timeout(struct hrtimer *timer)
 static void touch_boost_work_fn(struct work_struct *work)
 {
 	int i;
-	bool active = false;
+	unsigned long flags;
+	bool pending, active = false;
 
 	mutex_lock(&boost_lock);
-	if (!READ_ONCE(enable))
+	spin_lock_irqsave(&touch_event_lock, flags);
+	pending = touch_pending;
+	touch_pending = false;
+	spin_unlock_irqrestore(&touch_event_lock, flags);
+	if (!pending || !READ_ONCE(enable))
 		goto out;
 
 	for (i = 0; i < policy_num; i++) {
@@ -173,13 +191,12 @@ static void touch_boost_work_fn(struct work_struct *work)
 	}
 
 	if (active) {
-		boost_gen++;
-		boost_deadline = ktime_add_ms(ktime_get(), boost_duration);
+		/* Use one duration snapshot for both expiry tests and the timer. */
+		boost_deadline = ktime_add_ms(ktime_get(),
+					      READ_ONCE(boost_duration));
 		boost_active = true;
-		hrtimer_start(&touch_timer, ms_to_ktime(boost_duration),
-			      HRTIMER_MODE_REL);
+		hrtimer_start(&touch_timer, boost_deadline, HRTIMER_MODE_ABS);
 	} else {
-		boost_gen++;
 		hrtimer_try_to_cancel(&touch_timer);
 		boost_active = false;
 	}
@@ -187,17 +204,49 @@ out:
 	mutex_unlock(&boost_lock);
 }
 
+#ifdef CONFIG_MTK_FPSGO_V3
+static bool tb_fstb_suppresses_touch(void)
+{
+	unsigned long flags;
+	ktime_t now, delta;
+	bool suppress;
+
+	/* No FSTB mutex/callback or QoS operation in the input callback. */
+	spin_lock_irqsave(&fstb_touch_lock, flags);
+	now = ktime_get();
+	delta = ktime_sub(now, last_touch_time);
+	last_touch_time = now;
+	suppress = fpsgo_fstb_is_active_at(ktime_to_us(now),
+					 READ_ONCE(active_time)) &&
+		ktime_to_ms(delta) < READ_ONCE(time_to_last_touch);
+	spin_unlock_irqrestore(&fstb_touch_lock, flags);
+	return suppress;
+}
+#endif
+
 static void touch_input_event(struct input_handle *handle, unsigned int type,
 		unsigned int code, int value)
 {
+	unsigned long flags;
+
 	if (type != EV_KEY || code != BTN_TOUCH)
 		return;
 	if (!READ_ONCE(enable))
 		return;
+#ifdef CONFIG_MTK_FPSGO_V3
+	/* Both down and up update native last-touch time, even if up boost is off. */
+	if ((value == TOUCH_DOWN || value == TOUCH_UP) &&
+	    tb_fstb_suppresses_touch())
+		return;
+#endif
 	if ((value == TOUCH_DOWN && READ_ONCE(boost_down)) ||
 	    (value == TOUCH_UP && READ_ONCE(boost_up))) {
-		if (touch_wq)
+		spin_lock_irqsave(&touch_event_lock, flags);
+		if (READ_ONCE(enable) && touch_wq) {
+			touch_pending = true;
 			queue_work(touch_wq, &touch_boost_work);
+		}
+		spin_unlock_irqrestore(&touch_event_lock, flags);
 	}
 }
 
@@ -268,10 +317,15 @@ static int perfmgr_enable_proc_show(struct seq_file *m, void *v)
 
 static void tb_set_enable(int value)
 {
+	unsigned long flags;
+
 	mutex_lock(&boost_lock);
+	spin_lock_irqsave(&touch_event_lock, flags);
 	WRITE_ONCE(enable, value);
+	if (!value)
+		touch_pending = false;
+	spin_unlock_irqrestore(&touch_event_lock, flags);
 	if (!value) {
-		boost_gen++;
 		hrtimer_try_to_cancel(&touch_timer);
 		tb_release_locked();
 	}
@@ -356,6 +410,7 @@ static int perfmgr_force_stop_boost_proc_show(struct seq_file *m, void *v)
 static ssize_t perfmgr_force_stop_boost_proc_write(struct file *file,
 		const char __user *ubuf, size_t cnt, loff_t *pos)
 {
+	unsigned long flags;
 	int value;
 	int ret = tb_copy_int(ubuf, cnt, &value);
 
@@ -364,10 +419,13 @@ static ssize_t perfmgr_force_stop_boost_proc_write(struct file *file,
 
 	if (value == 1) {
 		mutex_lock(&boost_lock);
-		boost_gen++;
+		/* One-shot stop: discard old input, but allow subsequent touches. */
+		spin_lock_irqsave(&touch_event_lock, flags);
+		touch_pending = false;
+		spin_unlock_irqrestore(&touch_event_lock, flags);
 		hrtimer_try_to_cancel(&touch_timer);
 		tb_release_locked();
-		force_stop_boost = 0;
+		WRITE_ONCE(force_stop_boost, 0);
 		mutex_unlock(&boost_lock);
 	} else {
 		WRITE_ONCE(force_stop_boost, value);
@@ -474,8 +532,12 @@ static int perfmgr_usrtch_proc_show(struct seq_file *m, void *v)
 		seq_printf(m, "cluster_opp[%d]:\t%d\n", i,
 			   boost_opp_cluster[i]);
 	seq_printf(m, "duration(ns):\t%llu\n",
-		   (unsigned long long)boost_duration * 1000000ULL);
-	seq_printf(m, "active_time(us):\t%d\n", active_time);
+		   (unsigned long long)READ_ONCE(boost_duration) * NSEC_PER_MSEC);
+	seq_printf(m, "active_time(us):\t%d\n", READ_ONCE(active_time));
+#ifdef CONFIG_MTK_FPSGO_V3
+	seq_printf(m, "time_to_last_touch(ms):\t%d\n",
+		   READ_ONCE(time_to_last_touch));
+#endif
 	seq_puts(m, "-----------------------------------------------------\n");
 	mutex_unlock(&boost_lock);
 	return 0;
@@ -577,6 +639,16 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 			if (val > ACTIVE_TIME_MAX_US)
 				val = ACTIVE_TIME_MAX_US;
 			WRITE_ONCE(active_time, val);
+#ifdef CONFIG_MTK_FPSGO_V3
+		} else if (!strcmp(tok, "time_to_last_touch")) {
+			char *arg = tb_next_token(&cursor);
+
+			if (!arg || kstrtoint(arg, 10, &val) || val < 0) {
+				ret = -EINVAL;
+				break;
+			}
+			WRITE_ONCE(time_to_last_touch, val);
+#endif
 		} else {
 			ret = -EINVAL;
 			break;
@@ -591,21 +663,49 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 
 PROC_FOPS_RW(usrtch);
 
+static void __init tb_free_policies(void)
+{
+	int i;
+
+	for (i = 0; i < CLUSTER_MAX; i++) {
+		if (freq_req_added[i]) {
+			freq_qos_remove_request(&freq_min_request[i]);
+			freq_req_added[i] = false;
+		}
+		kfree(opp_table[i]);
+		opp_table[i] = NULL;
+		opp_count[i] = 0;
+	}
+	kfree(freq_min_request);
+	freq_min_request = NULL;
+	policy_num = 0;
+}
+
 static int __init tb_init_policies(void)
 {
 	struct cpufreq_policy *policy;
 	struct cpufreq_frequency_table *pos;
 	unsigned int *table;
-	int cpu, next_cpu, p, count, idx, ret;
+	cpumask_t visited;
+	int cpu, p, count, idx, ret;
 
+	/* Bind each OPP table and request to the same referenced policy. */
+	freq_min_request = kcalloc(CLUSTER_MAX, sizeof(*freq_min_request),
+				   GFP_KERNEL);
+	if (!freq_min_request)
+		return -ENOMEM;
+	cpumask_clear(&visited);
 	p = 0;
 	for_each_possible_cpu(cpu) {
+		if (cpumask_test_cpu(cpu, &visited))
+			continue;
 		policy = cpufreq_cpu_get(cpu);
 		if (!policy)
 			continue;
+		cpumask_or(&visited, &visited, policy->related_cpus);
 		if (p >= CLUSTER_MAX) {
 			cpufreq_cpu_put(policy);
-			break;
+			return -E2BIG;
 		}
 
 		count = 0;
@@ -616,7 +716,7 @@ static int __init tb_init_policies(void)
 		}
 		if (count <= 0) {
 			cpufreq_cpu_put(policy);
-			continue;
+			return -EINVAL;
 		}
 
 		table = kcalloc(count, sizeof(*table), GFP_KERNEL);
@@ -634,55 +734,21 @@ static int __init tb_init_policies(void)
 		boost_opp_cluster[p] =
 			(count > TOUCH_DEFAULT_OPP) ?
 			TOUCH_DEFAULT_OPP : (count - 1);
-		p++;
-
-		next_cpu = cpumask_last(policy->related_cpus);
+		ret = freq_qos_add_request(&policy->constraints,
+				&freq_min_request[p], FREQ_QOS_MIN, 0);
 		cpufreq_cpu_put(policy);
-		cpu = next_cpu;
+		if (ret < 0) {
+			pr_info("freq_qos_add_request fail, policy=%d ret=%d\n",
+				p, ret);
+			return ret;
+		}
+		/* Both 0 (unchanged constraint) and 1 are successful adds. */
+		freq_req_added[p] = true;
+		p++;
 	}
 	policy_num = p;
 
-	if (policy_num > 0) {
-		freq_min_request = kcalloc(policy_num,
-				sizeof(*freq_min_request), GFP_KERNEL);
-		if (!freq_min_request)
-			return -ENOMEM;
-	}
-
-	p = 0;
-	for_each_possible_cpu(cpu) {
-		policy = cpufreq_cpu_get(cpu);
-		if (!policy)
-			continue;
-		if (p >= policy_num) {
-			cpufreq_cpu_put(policy);
-			break;
-		}
-		count = 0;
-		if (policy->freq_table) {
-			cpufreq_for_each_valid_entry(pos, policy->freq_table) {
-				count++;
-			}
-		}
-		if (count <= 0) {
-			cpufreq_cpu_put(policy);
-			continue;
-		}
-		ret = freq_qos_add_request(&policy->constraints,
-				&freq_min_request[p], FREQ_QOS_MIN, 0);
-		if (ret < 0)
-			pr_info("freq_qos_add_request fail, policy=%d ret=%d\n",
-				p, ret);
-		else
-			freq_req_added[p] = true;
-		p++;
-
-		next_cpu = cpumask_last(policy->related_cpus);
-		cpufreq_cpu_put(policy);
-		cpu = next_cpu;
-	}
-
-	return 0;
+	return policy_num ? 0 : -ENODEV;
 }
 
 static int __init tb_init_usrtch(void)
@@ -693,8 +759,10 @@ static int __init tb_init_usrtch(void)
 	}
 
 	if (!proc_create("usrtch", 0664, perfmgr_tchbst_user_root,
-			 &perfmgr_usrtch_proc_fops))
+			 &perfmgr_usrtch_proc_fops)) {
 		pr_info("create /proc/perfmgr/tchbst/user/usrtch failed\n");
+		return -ENOMEM;
+	}
 
 	return 0;
 }
@@ -718,16 +786,6 @@ static int __init touch_boost_init(void)
 	};
 	int ret;
 
-	dir = proc_mkdir("touch_boost", NULL);
-	if (!dir)
-		return -ENOMEM;
-
-	for (i = 0; i < ARRAY_SIZE(entries); i++) {
-		if (!proc_create(entries[i].name, 0644, dir, entries[i].fops))
-			pr_info("create /proc/touch_boost/%s failed\n",
-				entries[i].name);
-	}
-
 	touch_wq = alloc_ordered_workqueue("touch_boost", WQ_MEM_RECLAIM);
 	if (!touch_wq)
 		return -ENOMEM;
@@ -741,19 +799,56 @@ static int __init touch_boost_init(void)
 		boost_opp_cluster[i] = -1;
 
 	ret = tb_init_policies();
-	if (ret)
+	if (ret) {
 		pr_info("policy init failed: %d\n", ret);
+		goto err_policies;
+	}
+
+	/* Publish writable controls only after locks, timer and QoS are ready. */
+	dir = proc_mkdir("touch_boost", NULL);
+	if (!dir) {
+		ret = -ENOMEM;
+		goto err_policies;
+	}
+	for (i = 0; i < ARRAY_SIZE(entries); i++) {
+		if (!proc_create(entries[i].name, 0644, dir, entries[i].fops)) {
+			pr_info("create /proc/touch_boost/%s failed\n",
+				entries[i].name);
+			ret = -ENOMEM;
+			goto err_proc;
+		}
+	}
 
 	ret = tb_init_usrtch();
-	if (ret)
+	if (ret) {
 		pr_info("usrtch init failed: %d\n", ret);
+		goto err_proc;
+	}
 
+#ifdef CONFIG_MTK_FPSGO_V3
+	last_touch_time = ktime_get();
+#endif
 	ret = input_register_handler(&touch_input_handler);
-	if (ret)
+	if (ret) {
 		pr_info("input_register_handler failed: %d\n", ret);
+		remove_proc_entry("usrtch", perfmgr_tchbst_user_root);
+		goto err_proc;
+	}
 
 	pr_info("initialized, policies=%d\n", policy_num);
 	return 0;
+
+err_proc:
+	remove_proc_subtree("touch_boost", NULL);
+err_policies:
+	tb_set_enable(0);
+	hrtimer_cancel(&touch_timer);
+	cancel_work_sync(&touch_boost_work);
+	cancel_work_sync(&touch_timeout_work);
+	destroy_workqueue(touch_wq);
+	touch_wq = NULL;
+	tb_free_policies();
+	return ret;
 }
 
 late_initcall_sync(touch_boost_init);

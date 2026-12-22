@@ -245,12 +245,104 @@ static int gcc_deq_bound_thrs;
 static int gcc_deq_bound_quota;
 static int gcc_positive_clamp;
 
-module_param(bhr, int, 0644);
-module_param(bhr_opp, int, 0644);
-module_param(bhr_opp_l, int, 0644);
-module_param(rescue_opp_f, int, 0644);
+static DEFINE_MUTEX(fbt_mlock);
+
+/*
+ * These are OPP offsets, not frequencies; negative offsets can index past
+ * the end of cpu_dvfs. Keep the donor's nonnegative, saturating semantics.
+ */
+static int fbt_param_set_opp(const char *val, const struct kernel_param *kp)
+{
+	struct kernel_param tmp = *kp;
+	int value, ret;
+
+	tmp.arg = &value;
+	ret = param_set_int(val, &tmp);
+	if (ret)
+		return ret;
+	if (value < 0)
+		return -EINVAL;
+
+	mutex_lock(&fbt_mlock);
+	*(int *)kp->arg = value;
+	mutex_unlock(&fbt_mlock);
+	return 0;
+}
+
+static int fbt_param_get_opp(char *buf, const struct kernel_param *kp)
+{
+	int ret;
+
+	mutex_lock(&fbt_mlock);
+	ret = param_get_int(buf, kp);
+	mutex_unlock(&fbt_mlock);
+	return ret;
+}
+
+static const struct kernel_param_ops fbt_opp_ops = {
+	.set = fbt_param_set_opp,
+	.get = fbt_param_get_opp,
+};
+
+/* Canonical HAL tuning ranges; serialize with the frame consumer. */
+static int fbt_param_set_tuning(const char *val, const struct kernel_param *kp)
+{
+	struct kernel_param tmp = *kp;
+	int value, ret, maximum = 100;
+
+	tmp.arg = &value;
+	ret = param_set_int(val, &tmp);
+	if (ret)
+		return ret;
+	if (kp->arg == &gcc_enq_bound_thrs || kp->arg == &gcc_deq_bound_thrs ||
+	    kp->arg == &gcc_deq_bound_quota)
+		maximum = 200;
+	if (value < 0 || value > maximum)
+		return -EINVAL;
+
+	mutex_lock(&fbt_mlock);
+	*(int *)kp->arg = value;
+	mutex_unlock(&fbt_mlock);
+	return 0;
+}
+
+static const struct kernel_param_ops fbt_tuning_ops = {
+	.set = fbt_param_set_tuning,
+	.get = fbt_param_get_opp,
+};
+
+/* Unsafe optional algorithms/affinity must not be activated through raw params. */
+static int fbt_param_set_unavailable(const char *val,
+		const struct kernel_param *kp)
+{
+	struct kernel_param tmp = *kp;
+	int value, ret;
+
+	tmp.arg = &value;
+	ret = param_set_int(val, &tmp);
+	if (ret)
+		return ret;
+	if (value < 0 || value > 1)
+		return -EINVAL;
+	if (value)
+		return -EOPNOTSUPP;
+	mutex_lock(&fbt_mlock);
+	*(int *)kp->arg = 0;
+	mutex_unlock(&fbt_mlock);
+	return 0;
+}
+
+static const struct kernel_param_ops fbt_unavailable_ops = {
+	.set = fbt_param_set_unavailable,
+	.get = fbt_param_get_opp,
+};
+
+module_param_cb(bhr, &fbt_tuning_ops, &bhr, 0644);
+module_param_cb(bhr_opp, &fbt_opp_ops, &bhr_opp, 0644);
+module_param_cb(bhr_opp_l, &fbt_opp_ops, &bhr_opp_l, 0644);
+module_param_cb(rescue_opp_f, &fbt_opp_ops, &rescue_opp_f, 0644);
 module_param(rescue_enhance_f, int, 0644);
-module_param(rescue_opp_c, int, 0644);
+module_param_cb(rescue_opp_c, &fbt_opp_ops, &rescue_opp_c, 0644);
 module_param(rescue_percent, int, 0644);
 module_param(min_rescue_percent, int, 0644);
 module_param(short_rescue_ns, int, 0644);
@@ -260,8 +352,8 @@ module_param(deqtime_bound, int, 0644);
 module_param(variance, int, 0644);
 module_param(floor_bound, int, 0644);
 module_param(kmin, int, 0644);
-module_param(floor_opp, int, 0644);
-module_param(loading_th, int, 0644);
+module_param_cb(floor_opp, &fbt_opp_ops, &floor_opp, 0644);
+module_param_cb(loading_th, &fbt_tuning_ops, &loading_th, 0644);
 module_param(sampling_period_MS, int, 0644);
 module_param(loading_adj_cnt, int, 0644);
 module_param(loading_debnc_cnt, int, 0644);
@@ -270,44 +362,44 @@ module_param(adjust_loading, int, 0644);
 module_param(fps_level_range, int, 0644);
 module_param(check_running, int, 0644);
 module_param(uboost_enhance_f, int, 0644);
-module_param(boost_affinity, int, 0644);
+module_param_cb(boost_affinity, &fbt_unavailable_ops, &boost_affinity, 0644);
 module_param(cm_big_cap, int, 0644);
 module_param(cm_tdiff, int, 0644);
 module_param(rescue_second_time, int, 0644);
 module_param(rescue_second_group, int, 0644);
 module_param(rescue_second_enable, int, 0644);
 module_param(rescue_second_enhance_f, int, 0644);
-module_param(qr_enable, int, 0644);
+module_param_cb(qr_enable, &fbt_unavailable_ops, &qr_enable, 0644);
 module_param(qr_t2wnt_x, int, 0644);
-module_param(qr_t2wnt_y_p, int, 0644);
+module_param_cb(qr_t2wnt_y_p, &fbt_tuning_ops, &qr_t2wnt_y_p, 0644);
 module_param(qr_t2wnt_y_n, int, 0644);
 module_param(qr_hwui_hint, int, 0644);
 module_param(qr_filter_outlier, int, 0644);
 module_param(qr_mod_frame, int, 0644);
 module_param(qr_debug, int, 0644);
-module_param(gcc_enable, int, 0644);
-module_param(gcc_reserved_up_quota_pct, int, 0644);
+module_param_cb(gcc_enable, &fbt_unavailable_ops, &gcc_enable, 0644);
+module_param_cb(gcc_reserved_up_quota_pct, &fbt_tuning_ops,
+		&gcc_reserved_up_quota_pct, 0644);
 module_param(gcc_reserved_down_quota_pct, int, 0644);
 module_param(gcc_window_size, int, 0644);
 module_param(gcc_std_filter, int, 0644);
 module_param(gcc_up_step, int, 0644);
 module_param(gcc_down_step, int, 0644);
 module_param(gcc_fps_margin, int, 0644);
-module_param(gcc_up_sec_pct, int, 0644);
+module_param_cb(gcc_up_sec_pct, &fbt_tuning_ops, &gcc_up_sec_pct, 0644);
 module_param(gcc_down_sec_pct, int, 0644);
 module_param(gcc_gpu_bound_loading, int, 0644);
 module_param(gcc_gpu_bound_time, int, 0644);
 module_param(gcc_cpu_unknown_sleep, int, 0644);
 module_param(gcc_check_under_boost, int, 0644);
 module_param(gcc_upper_clamp, int, 0644);
-module_param(gcc_enq_bound_thrs, int, 0644);
+module_param_cb(gcc_enq_bound_thrs, &fbt_tuning_ops, &gcc_enq_bound_thrs, 0644);
 module_param(gcc_enq_bound_quota, int, 0644);
-module_param(gcc_deq_bound_thrs, int, 0644);
-module_param(gcc_deq_bound_quota, int, 0644);
+module_param_cb(gcc_deq_bound_thrs, &fbt_tuning_ops, &gcc_deq_bound_thrs, 0644);
+module_param_cb(gcc_deq_bound_quota, &fbt_tuning_ops, &gcc_deq_bound_quota, 0644);
 module_param(gcc_positive_clamp, int, 0644);
 
 static DEFINE_SPINLOCK(freq_slock);
-static DEFINE_MUTEX(fbt_mlock);
 static DEFINE_SPINLOCK(loading_slock);
 static DEFINE_MUTEX(blc_mlock);
 
@@ -1334,7 +1426,7 @@ static int fbt_get_opp_by_normalized_cap(unsigned int cap, int cluster)
 {
 	int tgt_opp;
 
-	if (cluster >= cluster_num)
+	if (cluster < 0 || cluster >= cluster_num)
 		cluster = 0;
 
 	for (tgt_opp = (NR_FREQ_CPU - 1); tgt_opp > 0; tgt_opp--) {
@@ -2152,39 +2244,13 @@ static void fbt_check_var(long loading,
 static void fbt_do_boost(unsigned int blc_wt, int pid,
 	unsigned long long buffer_id)
 {
-	struct cpu_ctrl_data  *pld;
-	int *clus_opp;
-	unsigned int *clus_floor_freq;
+	struct cpu_ctrl_data pld[NR_CPUS];
 	int tgt_opp = 0;
+	unsigned int floor_freq;
 	unsigned int mbhr;
 	int mbhr_opp;
 	int cluster, i = 0;
 	int min_ceiling = 0;
-
-	pld =
-		kcalloc(cluster_num, sizeof(struct cpu_ctrl_data),
-				GFP_KERNEL);
-	if (!pld) {
-		FPSGO_LOGE("ERROR OOM %d\n", __LINE__);
-		return;
-	}
-
-	clus_opp =
-		kzalloc(cluster_num * sizeof(int), GFP_KERNEL);
-	if (!clus_opp) {
-		kfree(pld);
-		FPSGO_LOGE("ERROR OOM %d\n", __LINE__);
-		return;
-	}
-
-	clus_floor_freq =
-		kzalloc(cluster_num * sizeof(unsigned int), GFP_KERNEL);
-	if (!clus_floor_freq) {
-		kfree(pld);
-		kfree(clus_opp);
-		FPSGO_LOGE("ERROR OOM %d\n", __LINE__);
-		return;
-	}
 
 	if (cpu_max_freq <= 1)
 		fpsgo_systrace_c_fbt(pid, buffer_id, cpu_max_freq,
@@ -2193,16 +2259,15 @@ static void fbt_do_boost(unsigned int blc_wt, int pid,
 	for (cluster = 0 ; cluster < cluster_num; cluster++) {
 		tgt_opp = fbt_get_opp_by_normalized_cap(blc_wt, cluster);
 
-		clus_floor_freq[cluster] = cpu_dvfs[cluster].power[tgt_opp];
-		clus_opp[cluster] = tgt_opp;
+		floor_freq = cpu_dvfs[cluster].power[tgt_opp];
 
 		if (cluster == min_cap_cluster
-			&& blc_wt <= cpu_dvfs[min_cap_cluster].power[0]) {
-			mbhr_opp = max((clus_opp[cluster] - MAX(bhr_opp, bhr_opp_l)), 0);
+			&& blc_wt <= cpu_dvfs[min_cap_cluster].capacity_ratio[0]) {
+			mbhr_opp = max(tgt_opp - MAX(bhr_opp, bhr_opp_l), 0);
 		} else
-			mbhr_opp = max((clus_opp[cluster] - bhr_opp), 0);
+			mbhr_opp = max(tgt_opp - bhr_opp, 0);
 
-		mbhr = clus_floor_freq[cluster] * 100U;
+		mbhr = floor_freq * 100U;
 		mbhr = mbhr / cpu_max_freq;
 		mbhr = mbhr + (unsigned int)bhr;
 		mbhr = (min(mbhr, 100U) * cpu_max_freq);
@@ -2229,7 +2294,7 @@ static void fbt_do_boost(unsigned int blc_wt, int pid,
 		} else
 			pld[cluster].max = -1;
 
-		base_opp[cluster] = clus_opp[cluster];
+		base_opp[cluster] = tgt_opp;
 	}
 
 	if (cluster_num == 1 || pld[max_cap_cluster].max == -1
@@ -2250,10 +2315,6 @@ static void fbt_do_boost(unsigned int blc_wt, int pid,
 		fbt_set_boost_value(blc_wt);
 
 	fbt_set_ceiling(pld, pid, buffer_id);
-
-	kfree(pld);
-	kfree(clus_opp);
-	kfree(clus_floor_freq);
 }
 
 static void fbt_clear_state(struct render_info *thr)
@@ -2357,14 +2418,8 @@ static unsigned int fbt_get_max_userlimit_freq(void)
 	unsigned int max_cap = 0U;
 	unsigned int limited_cap;
 	int i;
-	int *clus_max_idx;
+	int clus_max_idx[NR_CPUS];
 	int max_cluster = 0;
-
-	clus_max_idx =
-		kcalloc(cluster_num, sizeof(int), GFP_KERNEL);
-
-	if (!clus_max_idx)
-		return 100U;
 
 	for (i = 0; i < cluster_num; i++)
 		clus_max_idx[i] = mt_ppm_userlimit_freq_limit_by_others(i);
@@ -2390,8 +2445,6 @@ static unsigned int fbt_get_max_userlimit_freq(void)
 	mutex_unlock(&fbt_mlock);
 
 	limited_cap = max_cap;
-
-	kfree(clus_max_idx);
 
 	return limited_cap;
 }
@@ -3471,7 +3524,7 @@ void fpsgo_ctrl2fbt_cpufreq_cb(int cid, unsigned long freq)
 	if (!fbt_enable)
 		return;
 
-	if (cid >= cluster_num)
+	if (cid < 0 || cid >= cluster_num)
 		return;
 
 	curr_cb_ts = fpsgo_get_time();
@@ -4210,6 +4263,12 @@ int fbt_switch_idleprefer(int enable)
 {
 	int last_enable;
 
+	if (enable < 0 || enable > 1)
+		return -EINVAL;
+	/* Native latency-sensitive votes are not proven legacy prefer-idle. */
+	if (enable)
+		return -EOPNOTSUPP;
+
 	mutex_lock(&fbt_mlock);
 
 	if (!fbt_enable) {
@@ -4276,45 +4335,34 @@ static ssize_t light_loading_policy_show(struct kobject *kobj,
 		struct kobj_attribute *attr,
 		char *buf)
 {
-	char temp[FPSGO_SYSFS_MAX_BUFF_SIZE] = "";
-	int posi = 0;
-	int length;
+	int val;
 
 	mutex_lock(&fbt_mlock);
-	length = scnprintf(temp + posi,
-			FPSGO_SYSFS_MAX_BUFF_SIZE - posi,
-			"light loading policy:%d\n", loading_policy);
-	posi += length;
-	length = scnprintf(temp + posi,
-			FPSGO_SYSFS_MAX_BUFF_SIZE - posi,
-			"0 means bypass, other value(1-100) means percent.\n");
-	posi += length;
+	val = loading_policy;
 	mutex_unlock(&fbt_mlock);
 
-	return scnprintf(buf, PAGE_SIZE, "%s", temp);
+	return scnprintf(buf, PAGE_SIZE,
+		"light loading policy:%d\n"
+		"0 means bypass, other value(1-100) means percent.\n", val);
 }
 
 static ssize_t light_loading_policy_store(struct kobject *kobj,
 		struct kobj_attribute *attr,
 		const char *buf, size_t count)
 {
-	int val = -1;
-	char acBuffer[FPSGO_SYSFS_MAX_BUFF_SIZE];
-	int arg;
+	int val, ret;
 
-	if ((count > 0) && (count < FPSGO_SYSFS_MAX_BUFF_SIZE)) {
-		if (scnprintf(acBuffer, FPSGO_SYSFS_MAX_BUFF_SIZE, "%s", buf)) {
-			if (kstrtoint(acBuffer, 0, &arg) == 0)
-				val = arg;
-			else
-				return count;
-		}
-	}
-
+	if (!count || count >= FPSGO_SYSFS_MAX_BUFF_SIZE)
+		return -EINVAL;
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
 	if (val < 0 || val > 100)
-		return count;
+		return -EINVAL;
 
+	mutex_lock(&fbt_mlock);
 	loading_policy = val;
+	mutex_unlock(&fbt_mlock);
 
 	return count;
 }
@@ -4339,20 +4387,16 @@ static ssize_t switch_idleprefer_store(struct kobject *kobj,
 		struct kobj_attribute *attr,
 		const char *buf, size_t count)
 {
-	int val = -1;
-	char acBuffer[FPSGO_SYSFS_MAX_BUFF_SIZE];
-	int arg;
+	int val, ret;
 
-	if ((count > 0) && (count < FPSGO_SYSFS_MAX_BUFF_SIZE)) {
-		if (scnprintf(acBuffer, FPSGO_SYSFS_MAX_BUFF_SIZE, "%s", buf)) {
-			if (kstrtoint(acBuffer, 0, &arg) == 0)
-				val = arg;
-			else
-				return count;
-		}
-	}
-
-	fbt_switch_idleprefer(val);
+	if (!count || count >= FPSGO_SYSFS_MAX_BUFF_SIZE)
+		return -EINVAL;
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	ret = fbt_switch_idleprefer(val);
+	if (ret)
+		return ret;
 
 	return count;
 }
@@ -4755,37 +4799,31 @@ static ssize_t llf_task_policy_store(struct kobject *kobj,
 		struct kobj_attribute *attr,
 		const char *buf, size_t count)
 {
-	int val = 0;
-	int orig_policy;
-	char acBuffer[FPSGO_SYSFS_MAX_BUFF_SIZE];
-	int arg;
+	int val, ret;
 
-	if ((count > 0) && (count < FPSGO_SYSFS_MAX_BUFF_SIZE)) {
-		if (scnprintf(acBuffer, FPSGO_SYSFS_MAX_BUFF_SIZE, "%s", buf)) {
-			if (kstrtoint(acBuffer, 0, &arg) == 0)
-				val = arg;
-			else
-				return count;
-		}
-	}
+	if (!count || count >= FPSGO_SYSFS_MAX_BUFF_SIZE)
+		return -EINVAL;
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (val < FPSGO_TPOLICY_NONE || val >= FPSGO_TPOLICY_MAX)
+		return -EINVAL;
+	/* Affinity ownership/restoration is not implemented by this port. */
+	if (val == FPSGO_TPOLICY_AFFINITY)
+		return -EOPNOTSUPP;
+
+#ifndef CONFIG_MTK_SCHED_CPU_PREFER
+	if (val == FPSGO_TPOLICY_PREFER)
+		return -EOPNOTSUPP;
+#endif
 
 	mutex_lock(&fbt_mlock);
-	if (!fbt_enable) {
-		mutex_unlock(&fbt_mlock);
-		return count;
-	}
-
-	if (val < FPSGO_TPOLICY_NONE || val >= FPSGO_TPOLICY_MAX) {
-		mutex_unlock(&fbt_mlock);
-		return count;
-	}
 
 	if (llf_task_policy == val) {
 		mutex_unlock(&fbt_mlock);
 		return count;
 	}
 
-	orig_policy = llf_task_policy;
 	llf_task_policy = val;
 	fpsgo_main_trace("fpsgo set llf_task_policy %d",
 		llf_task_policy);
@@ -5180,7 +5218,8 @@ int __init fbt_cpu_init(void)
 	_gdfrc_fps_limit = TARGET_DEFAULT_FPS;
 	vsync_period = GED_VSYNC_MISS_QUANTUM_NS;
 
-	fbt_idleprefer_enable = 1;
+	/* No verified legacy prefer-idle scheduler backend in this port. */
+	fbt_idleprefer_enable = 0;
 	suppress_ceiling = 1;
 	down_throttle_ns = -1;
 	fbt_down_throttle_enable = 1;

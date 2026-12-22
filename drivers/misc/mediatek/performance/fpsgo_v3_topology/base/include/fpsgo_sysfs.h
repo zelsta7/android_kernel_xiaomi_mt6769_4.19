@@ -36,7 +36,7 @@ void fpsgo_sysfs_create_file(struct kobject *parent,
 		struct kobj_attribute *kobj_attr);
 void fpsgo_sysfs_remove_file(struct kobject *parent,
 		struct kobj_attribute *kobj_attr);
-void fpsgo_sysfs_init(void);
+int fpsgo_sysfs_init(void);
 void fpsgo_sysfs_exit(void);
 
 extern struct kobject *kernel_kobj;

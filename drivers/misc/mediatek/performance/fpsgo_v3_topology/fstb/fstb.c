@@ -4,6 +4,7 @@
  */
 
 #include <linux/wait.h>
+#include <linux/atomic.h>
 #include <linux/version.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -20,6 +21,7 @@
 #include <linux/sched/clock.h>
 #include <asm/div64.h>
 #include <mt-plat/fpsgo_common.h>
+#include <mt-plat/fpsgo_activity.h>
 #include "../fbt/include/fbt_cpu.h"
 #include "../fbt/include/xgf.h"
 #include "fpsgo_base.h"
@@ -85,14 +87,16 @@ static int nr_fps_levels = MAX_NR_FPS_LEVELS;
 
 static int fstb_fps_klog_on;
 static int fstb_enable, fstb_active, fstb_active_dbncd, fstb_idle_cnt;
-static long long last_update_ts;
+static atomic64_t last_update_ts = ATOMIC64_INIT(0);
+static atomic64_t activity_seq = ATOMIC64_INIT(0);
+static atomic_t activity_ready = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(activity_queue);
 
 static void reset_fps_level(void);
 static int set_soft_fps_level(int nr_level,
 		struct fps_level *level);
 
 static DEFINE_MUTEX(fstb_lock);
-static DEFINE_MUTEX(fstb_fps_active_time);
 static DEFINE_MUTEX(fstb_cam_active_time);
 
 void (*gbe_fstb2gbe_poll_fp)(struct hlist_head *list);
@@ -129,23 +133,35 @@ int is_fstb_enable(void)
 	return fstb_enable;
 }
 
+int fpsgo_fstb_is_active_at(s64 now_us, s64 lookback_us)
+{
+	s64 last_us = atomic64_read(&last_update_ts);
+
+	/* No fabricated boot activity, negative lookback or future timestamp. */
+	return lookback_us > 0 && last_us > 0 && now_us >= last_us &&
+		now_us - last_us < lookback_us;
+}
+
 int is_fstb_active(long long time_diff)
 {
-	int active = 0;
-	ktime_t cur_time;
-	long long cur_time_us;
+	return fpsgo_fstb_is_active_at(ktime_to_us(ktime_get()), time_diff);
+}
 
-	cur_time = ktime_get();
-	cur_time_us = ktime_to_us(cur_time);
+int fpsgo_fstb_wait_active(void)
+{
+	s64 seq;
+	int ret;
 
-	mutex_lock(&fstb_fps_active_time);
-
-	if (cur_time_us - last_update_ts < time_diff)
-		active = 1;
-
-	mutex_unlock(&fstb_fps_active_time);
-
-	return active;
+	if (!atomic_read(&activity_ready))
+		return -EAGAIN;
+	seq = atomic64_read(&activity_seq);
+	/* Each caller waits for a new render; no shared consumable flag to lose. */
+	ret = wait_event_interruptible(activity_queue,
+		atomic64_read(&activity_seq) != seq ||
+		!atomic_read(&activity_ready));
+	if (ret)
+		return ret;
+	return atomic_read(&activity_ready) ? 0 : -ESHUTDOWN;
 }
 
 struct k_list {
@@ -493,7 +509,7 @@ static int switch_redner_fps_range(char *proc_name,
 
 	/* check if levels are interleaving */
 	for (i = 0; i < nr_level; i++) {
-		if (level[i].end > level[i].start ||
+		if (level[i].end <= 0 || level[i].end > level[i].start ||
 				(i > 0 && level[i].start > level[i - 1].end)) {
 			return -EINVAL;
 		}
@@ -1483,12 +1499,13 @@ void fpsgo_comp2fstb_queue_time_update(int pid, unsigned long long bufID,
 	}
 
 out:
+	if (cur_time_us) {
+		atomic64_set(&last_update_ts, cur_time_us);
+		atomic64_inc(&activity_seq);
+	}
 	mutex_unlock(&fstb_lock);
-
-	mutex_lock(&fstb_fps_active_time);
 	if (cur_time_us)
-		last_update_ts = cur_time_us;
-	mutex_unlock(&fstb_fps_active_time);
+		wake_up_interruptible(&activity_queue);
 }
 
 static int fstb_get_queue_fps1(struct FSTB_FRAME_INFO *iter,
@@ -2110,7 +2127,7 @@ static int set_soft_fps_level(int nr_level, struct fps_level *level)
 	if (nr_level != 1)
 		goto set_fps_level_err;
 
-	if (level->end > level->start)
+	if (level->end <= 0 || level->end > level->start)
 		goto set_fps_level_err;
 
 	memcpy(fps_levels, level, nr_level * sizeof(struct fps_level));
@@ -2148,25 +2165,23 @@ static ssize_t set_render_no_ctrl_store(struct kobject *kobj,
 		struct kobj_attribute *attr,
 		const char *buf, size_t count)
 {
-	char acBuffer[FPSGO_SYSFS_MAX_BUFF_SIZE];
 	int arg;
-	int ret = 0;
+	int ret;
 
-	if ((count > 0) && (count < FPSGO_SYSFS_MAX_BUFF_SIZE)) {
-		if (scnprintf(acBuffer, FPSGO_SYSFS_MAX_BUFF_SIZE, "%s", buf)) {
-			if (kstrtoint(acBuffer, 0, &arg) != 0)
-				goto out;
-			mtk_fstb_dprintk_always("%s %d\n", __func__, arg);
-			fpsgo_systrace_c_fstb_man(arg > 0 ? arg : -arg,
-				0, arg > 0, "force_no_ctrl");
-			if (arg > 0)
-				ret = switch_thread_no_ctrl(arg, 1);
-			else
-				ret = switch_thread_no_ctrl(-arg, 0);
-		}
-	}
+	if (!count || count >= FPSGO_SYSFS_MAX_BUFF_SIZE)
+		return -EINVAL;
+	ret = kstrtoint(buf, 0, &arg);
+	if (ret)
+		return ret;
+	if (!arg || arg == INT_MIN)
+		return -EINVAL;
 
-out:
+	mtk_fstb_dprintk_always("%s %d\n", __func__, arg);
+	fpsgo_systrace_c_fstb_man(arg > 0 ? arg : -arg,
+		0, arg > 0, "force_no_ctrl");
+	ret = switch_thread_no_ctrl(arg > 0 ? arg : -arg, arg > 0);
+	if (ret)
+		return ret;
 	return count;
 }
 
@@ -2183,25 +2198,23 @@ static ssize_t set_render_max_fps_store(struct kobject *kobj,
 		struct kobj_attribute *attr,
 		const char *buf, size_t count)
 {
-	char acBuffer[FPSGO_SYSFS_MAX_BUFF_SIZE];
 	int arg;
-	int ret = 0;
+	int ret;
 
-	if ((count > 0) && (count < FPSGO_SYSFS_MAX_BUFF_SIZE)) {
-		if (scnprintf(acBuffer, FPSGO_SYSFS_MAX_BUFF_SIZE, "%s", buf)) {
-			if (kstrtoint(acBuffer, 0, &arg) != 0)
-				goto out;
-			mtk_fstb_dprintk_always("%s %d\n", __func__, arg);
-			fpsgo_systrace_c_fstb_man(arg > 0 ? arg : -arg,
-				0, arg > 0, "force_max_fps");
-			if (arg > 0)
-				ret = switch_thread_max_fps(arg, 1);
-			else
-				ret = switch_thread_max_fps(-arg, 0);
-		}
-	}
+	if (!count || count >= FPSGO_SYSFS_MAX_BUFF_SIZE)
+		return -EINVAL;
+	ret = kstrtoint(buf, 0, &arg);
+	if (ret)
+		return ret;
+	if (!arg || arg == INT_MIN)
+		return -EINVAL;
 
-out:
+	mtk_fstb_dprintk_always("%s %d\n", __func__, arg);
+	fpsgo_systrace_c_fstb_man(arg > 0 ? arg : -arg,
+		0, arg > 0, "force_max_fps");
+	ret = switch_thread_max_fps(arg > 0 ? arg : -arg, arg > 0);
+	if (ret)
+		return ret;
 	return count;
 }
 
@@ -2268,6 +2281,7 @@ static ssize_t fstb_soft_level_show(struct kobject *kobj,
 	int length;
 	int i;
 
+	mutex_lock(&fstb_lock);
 	length = scnprintf(temp + pos, FPSGO_SYSFS_MAX_BUFF_SIZE - pos,
 			"%d ", nr_fps_levels);
 	pos += length;
@@ -2281,6 +2295,7 @@ static ssize_t fstb_soft_level_show(struct kobject *kobj,
 			"\n");
 	pos += length;
 
+	mutex_unlock(&fstb_lock);
 	return scnprintf(buf, PAGE_SIZE, "%s", temp);
 }
 
@@ -2295,7 +2310,7 @@ static ssize_t fstb_soft_level_store(struct kobject *kobj,
 
 	new_levels = kmalloc(sizeof(fps_levels), GFP_KERNEL);
 	if (new_levels == NULL)
-		return count;
+		return -ENOMEM;
 
 
 	if ((count > 0) && (count < FPSGO_SYSFS_MAX_BUFF_SIZE)) {
@@ -2307,6 +2322,7 @@ static ssize_t fstb_soft_level_store(struct kobject *kobj,
 			if (!substr ||
 					kstrtoint(substr, 10,
 					&new_nr_fps_levels) != 0 ||
+					new_nr_fps_levels < 1 ||
 					new_nr_fps_levels > MAX_NR_FPS_LEVELS) {
 				ret = -EINVAL;
 				goto err;
@@ -2338,20 +2354,18 @@ static ssize_t fstb_soft_level_store(struct kobject *kobj,
 				}
 			}
 
-			ret = !set_soft_fps_level(
+			ret = set_soft_fps_level(
 				new_nr_fps_levels, new_levels);
 
-			if (ret == 1)
+			if (!ret)
 				ret = count;
-			else
-				ret = -EINVAL;
 		}
 	}
 
 err:
 	kfree(new_levels);
 
-	return count;
+	return ret;
 }
 
 static KOBJ_ATTR_RW(fstb_soft_level);
@@ -2367,6 +2381,7 @@ static ssize_t fstb_fps_list_show(struct kobject *kobj,
 	int length;
 
 
+	mutex_lock(&fstb_lock);
 	hlist_for_each_entry(rtfiter, &fstb_render_target_fps, hlist) {
 		length = scnprintf(temp + pos, FPSGO_SYSFS_MAX_BUFF_SIZE - pos,
 			"%s %d %d ",
@@ -2387,6 +2402,7 @@ static ssize_t fstb_fps_list_show(struct kobject *kobj,
 		pos += length;
 	}
 
+	mutex_unlock(&fstb_lock);
 	return scnprintf(buf, PAGE_SIZE, "%s", temp);
 }
 
@@ -2401,7 +2417,7 @@ static ssize_t fstb_fps_list_store(struct kobject *kobj,
 	int  nr_level, start_fps, end_fps;
 	int mode = 1;
 	int pid = 0;
-	int ret = 0;
+	int ret = -EINVAL;
 	struct fps_level level[MAX_NR_RENDER_FPS_LEVELS];
 
 	if ((count > 0) && (count < FPSGO_SYSFS_MAX_BUFF_SIZE)) {
@@ -2445,20 +2461,19 @@ static ssize_t fstb_fps_list_store(struct kobject *kobj,
 			}
 
 			if (mode == 0) {
-				if (switch_process_fps_range(proc_name,
-					nr_level, level))
-					ret = -EINVAL;
+				ret = switch_process_fps_range(proc_name,
+					nr_level, level);
 			} else {
-				if (switch_thread_fps_range(pid,
-					nr_level, level))
-					ret = -EINVAL;
+				ret = switch_thread_fps_range(pid,
+					nr_level, level);
 			}
-
+			if (!ret)
+				ret = count;
 		}
 	}
 
 err:
-	return count;
+	return ret;
 }
 
 static KOBJ_ATTR_RW(fstb_fps_list);
@@ -2837,6 +2852,12 @@ int mtk_fstb_init(void)
 
 	num_cluster = arch_get_nr_clusters();
 
+	wq = create_singlethread_workqueue("mt_fstb");
+	if (!wq)
+		return -ENOMEM;
+	hrtimer_init(&hrt, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	hrt.function = &mt_fstb;
+
 	ged_kpi_output_gfx_info2_fp = gpu_time_update;
 
 
@@ -2881,26 +2902,22 @@ int mtk_fstb_init(void)
 
 	reset_fps_level();
 
-	wq = create_singlethread_workqueue("mt_fstb");
-	if (!wq)
-		goto err;
-
-	hrtimer_init(&hrt, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	hrt.function = &mt_fstb;
-
+	atomic_set(&activity_ready, 1);
 	mtk_fstb_dprintk_always("init done\n");
 
 	return 0;
-
-err:
-	return -1;
 }
 
-int __exit mtk_fstb_exit(void)
+int mtk_fstb_exit(void)
 {
 	mtk_fstb_dprintk("exit\n");
 
+	atomic_set(&activity_ready, 0);
+	wake_up_interruptible(&activity_queue);
 	disable_fstb_timer();
+	WRITE_ONCE(ged_kpi_output_gfx_info2_fp, NULL);
+	destroy_workqueue(wq);
+	wq = NULL;
 
 	fpsgo_sysfs_remove_file(fstb_kobj,
 			&kobj_attr_fpsgo_status);

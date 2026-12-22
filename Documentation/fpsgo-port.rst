@@ -1,7 +1,24 @@
 Selene FPSGO development branch
 ==============================
 
-The port starts from main-eternal commit
+Current review is **not activation-ready**. Targeted component compilation/LTO
+is authorized and native-publication CFI checks now pass. Full kernel link
+still waits for parent FINAL patches plus KSU import; packaging/device actions
+wait for parent review. Eventual FPSGO artifact is **boot-ksu only**.
+The current parent branch is ``eternal-optimisations``, observed at
+``3bbdfcd6c0c82db5f13391b6c16469fd44d99964``; its rename is not release.
+The earlier isolated build was stopped and its partial output preserved.
+The old donor-only checker still fails, but component links containing the
+real native callback-publication glue and consumers pass without bypasses.
+Final-kernel CFI and runtime remain unverified. Current evidence and the exact
+unsupported-feature checklist are in ``review-20261222/``. Build recipes
+below are historical/reproduction documentation, not authorization for a stale
+full kernel link. See ``review-20261222/CURRENT-IMPLEMENTATION.md`` for the
+later targeted-link results, source safeguards and separate vendor proposal.
+
+The reviewed branch retains the complete optimized baseline at
+76d00ef7fe950db3ae7086f7a1c2de42c9107b27, then replays the two FPSGO
+commits. The older port branched at
 3f2cafa10cc89148cfdc80065ff65ba4f157afa6. The donor is Xiaomi's Earth
 Android S release, MiCode/Xiaomi_Kernel_OpenSource commit
 42825e29c289447816d10d53f07220ba2833b39d (Linux 4.19.191).
@@ -49,8 +66,11 @@ which is off when there are no task votes.
 
 Group votes select Android CPU groups by name rather than creation order and
 hold CSS references until withdrawal, including when the group was removed.
-FPSGO's idle preference, schedutil rate and sync-hint votes remain separate
-from userspace settings. Withdrawing rate votes recomputes the effective
+Schedutil rate and sync-hint votes remain separate from userspace settings.
+The existing native idle adapter is not proven equivalent to legacy
+prefer-idle; FBT now defaults that feature off and rejects enable with
+EOPNOTSUPP. No schedtune/EAS-to-uclamp equivalence is claimed.
+Withdrawing rate votes recomputes the effective
 limits from the current governor tunables. Neither this adapter nor FPSGO
 changes frequency/voltage tables or disables thermal and charging controls.
 
@@ -127,29 +147,55 @@ the environment. Limit both make jobs and ThinLTO backend jobs on hosts
 with limited memory. The build does not download inputs automatically.
 Do not copy an arbitrary fpsgo.ko or disable CFI, SCS or module versioning.
 
-For a separate code-generation check, link only estimator/built-in.a with
-ld.lld -r --whole-archive, then run scripts/fpsgo-check-estimator.py with
+Historical standalone code-generation recipe (still frozen): run
+scripts/fpsgo-check-estimator.py with
 --input naming the pinned input, --adapted naming estimator/rock_xgf.o,
 --codegen naming the resulting ELF object, and --llvm-bin naming the
-target toolchain's bin directory. This checks CFI metadata preservation,
-SCS-only x18 accesses, native allocations and the absence of FP/SIMD registers.
+target toolchain's bin directory. A valid later test must include live native
+callback-publication/caller context; an estimator-only object without the glue
+is insufficient for noncanonical CFI. The saved standalone ELF currently has
+no accepting checker cases and fails verification. Do not repeat a link before
+FINAL release or weaken the checker. See
+``review-20261222/static-followup/estimator-cfi/DIAGNOSIS.md``.
+
+The separate ``--metadata-only`` mode emits an explicitly IR-only result.
+With ``--native-contract-ir`` it compares all seven target callback contracts;
+these currently match, but code-generation, linked target acceptance, SCS/x18
+instructions and runtime behavior remain unverified by that mode. Native IR
+probe/tests emit LLVM text, not target objects or a link.
 
 Transport and validation status
 -------------------------------
 
 The frame ioctl preserves the 40-byte ARM64/ARM32 package and supports
 queue/dequeue, API connection, buffer IDs, vsync, swap-buffer and FPS reads.
-Unsupported touch, GBE and AI operations return an error rather than a
-success stub. Optional logical-render/timer and xgff dependency helpers
+Activity-query20 now reports the real FSTB render lookback in microseconds.
+Render-edge-wait21 sleeps interruptibly until a new enabled render update,
+with readiness and teardown errors. Both match the inspected32/64-bit native
+producer ABI statically, not a loaded-library/device verification.
+
+With FPSGO configured, touch suppression uses the native FSTB activity
+lookback plus the separate last-touch interval in milliseconds. Input
+callbacks read an atomic timestamp without taking FSTB's sleeping mutex.
+With FPSGO absent this gate is compiled out. The parent's reviewed touch
+expiry/cancel/init/table fixes remain intact.
+
+Unsupported touch, command-polling, GBE, SBE rescue and AI operations return
+an error rather than a success stub. Optional logical-render/timer and xgff dependency helpers
 inherited from Earth remain limitations; this is not a port of every
 MediaTek performance service.
 
-Component compilation with strict CFI, SCS and MODVERSIONS passes, including
+The following build results describe the earlier port before the optimized
+baseline replay; they are not validation of the current merged branch.
+Current review/build evidence is recorded separately in
+``review-20261222/``.
+
+Historical pre-replay report: component compilation with strict CFI, SCS and MODVERSIONS passes, including
 the FPSGO subtree and changed scheduler/QoS objects. A standalone ARM64 LTO
 link of the adapted estimator also passes. Inspection finds the expected
 estimator CFI type, no FP/SIMD registers, and x18 accesses only for SCS.
 
-A complete kernel build now passes with both options enabled: ThinLTO
+That earlier port reported a complete kernel build with both options enabled: ThinLTO
 ``vmlinux.o``, ``MODPOST``, ``LD vmlinux``, ``SORTEX``, ``Image`` and
 ``Image.gz`` all complete, and the resulting image contains
 ``fpsgo_estimator_init``, ``xgf_ko_init`` and ``__cfi_check``. The scheduler
