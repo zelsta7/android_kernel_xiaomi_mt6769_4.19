@@ -16,6 +16,8 @@ static void reset_mock(void) {
     allocation_calls = allocation_fail_at = qos_calls = qos_fail_at = qos_success = 0;
     proc_calls = proc_fail_at = proc_live = qhead = qtail = 0;
     fail_input = fail_wq = false;
+    fail_copy = false;
+    timer_callback_running = false; qos_update_hook = NULL;
     enable = 1; boost_up = 0; boost_down = 1; force_stop_boost = 0;
     boost_duration = TOUCH_TIMEOUT_MS; touch_boost_opp = TOUCH_DEFAULT_OPP;
     active_time = ACTIVE_TIME_DEFAULT_US; boost_active = false;
@@ -168,6 +170,105 @@ static void test_input_connections(void) {
     CHECK(!allocations_live && !registered_handles && !open_handles);
 }
 #ifdef FIXED_NATIVE
+static void touch_during_update(void) { event(TOUCH_DOWN); }
+static void test_running_work_and_callback(void) {
+    setup(); qos_update_hook = touch_during_update;
+    event(TOUCH_DOWN); drain();
+    CHECK(!qos_update_hook && !touch_pending && boost_active && touch_timer.armed);
+    expire(); CHECK(!boost_active && !freq_min_request[0].value); teardown();
+    for (int stop_kind = 0; stop_kind < 2; stop_kind++) {
+        for (int order = 0; order < 2; order++) {
+            setup(); event(TOUCH_DOWN); drain();
+            timer_callback_running = true; touch_timer.armed = false;
+            if (stop_kind) CHECK(stop(1) == 1);
+            else CHECK(cmd("enable^0 enable^1") > 0);
+            CHECK(!boost_active && !freq_min_request[0].value);
+            if (order) { touch_timeout(&touch_timer); event(TOUCH_DOWN); }
+            else { event(TOUCH_DOWN); touch_timeout(&touch_timer); }
+            timer_callback_running = false; drain();
+            CHECK(boost_active && touch_timer.armed);
+            expire(); CHECK(!boost_active && !freq_min_request[0].value); teardown();
+        }
+    }
+}
+static void test_counted_input_rejection(void) {
+    setup();
+    const char *commands[] = { "enable^0", "touch_opp^0", "cluster_opp^0^-2",
+                              "duration^10000000", "active_time^1" };
+    for (size_t i = 0; i < ARRAY_SIZE(commands); i++) {
+        char input[128];
+        size_t n = strlen(commands[i]);
+        memcpy(input, commands[i], n);
+        memcpy(input + n, "\0bogus^9", 8);
+        CHECK(perfmgr_usrtch_proc_write(NULL, input, n + 8, NULL) == -EINVAL);
+        CHECK(enable == 1 && touch_boost_opp == 2 && boost_opp_cluster[0] == 2);
+        CHECK(boost_duration == 100 && active_time == 100000);
+        /* Selected vendor uses strlen/string length, not length + terminator. */
+        CHECK(perfmgr_usrtch_proc_write(NULL, input, n + 1, NULL) == -EINVAL);
+    }
+    struct { ssize_t (*write)(struct file *, const char *, size_t, loff_t *); const char *value; } legacy[] = {
+        { perfmgr_enable_proc_write, "0" },
+        { perfmgr_boost_duration_proc_write, "10" },
+        { perfmgr_boost_up_proc_write, "1" },
+        { perfmgr_boost_down_proc_write, "0" },
+        { perfmgr_force_stop_boost_proc_write, "1" },
+        { perfmgr_boost_opp_cluster_0_proc_write, "0" },
+        { perfmgr_boost_opp_cluster_1_proc_write, "0" },
+        { perfmgr_boost_opp_cluster_2_proc_write, "0" },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(legacy); i++) {
+        char input[32]; size_t n = strlen(legacy[i].value);
+        memcpy(input, legacy[i].value, n); memcpy(input + n, "\0junk", 5);
+        CHECK(legacy[i].write(NULL, input, n + 5, NULL) == -EINVAL);
+        CHECK(legacy[i].write(NULL, input, n + 1, NULL) == -EINVAL);
+    }
+    CHECK(enable == 1 && boost_up == 0 && boost_down == 1 && force_stop_boost == 0);
+    CHECK(boost_duration == 100 && boost_opp_cluster[0] == 2 && boost_opp_cluster[1] == 1);
+    char page[4096]; memset(page, ' ', sizeof(page));
+    CHECK(perfmgr_usrtch_proc_write(NULL, page, sizeof(page), NULL) == -EINVAL);
+    fail_copy = true;
+    CHECK(perfmgr_enable_proc_write(NULL, "0", 1, NULL) == -EFAULT);
+    CHECK(cmd("enable^0") == -EINVAL);
+    fail_copy = false;
+    CHECK(enable == 1 && !boost_active);
+    teardown();
+}
+static void test_transactional_batches(void) {
+    setup(); event(TOUCH_DOWN); drain();
+    const char *bad[] = {
+        "enable^0 bogus^1", "touch_opp^0 cluster_opp^2^0",
+        "cluster_opp^0^-2 duration^-1", "duration^10000000 bogus^2",
+        "active_time^7 enable^", "enable^0 enable^1 touch_opp^16",
+        "touch_opp^0 cluster_opp^0^-1 duration^9223372036854775808",
+        "active_time^1 duration^10 cluster_opp^0^16"
+    };
+    ktime_t deadline = boost_deadline;
+    for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
+        CHECK(cmd(bad[i]) == -EINVAL);
+        CHECK(enable == 1 && touch_boost_opp == 2 && boost_opp_cluster[0] == 2 && boost_opp_cluster[1] == 1);
+        CHECK(boost_duration == 100 && active_time == 100000);
+        CHECK(boost_active && touch_timer.armed && boost_deadline == deadline && touch_timer.at == deadline);
+        CHECK(freq_min_request[0].value == 300 && freq_min_request[1].value == 1000);
+    }
+    event(TOUCH_DOWN);
+    CHECK(cmd("enable^0 bogus^1") == -EINVAL && touch_pending);
+    drain(); CHECK(boost_active);
+    CHECK(cmd("touch_opp^0 cluster_opp^0^-2 cluster_opp^0^-1 duration^99999999 active_time^2147483647") > 0);
+    CHECK(touch_boost_opp == 0 && boost_opp_cluster[0] == 0 && boost_opp_cluster[1] == 0);
+    CHECK(boost_duration == 99 && active_time == 1000000);
+    CHECK(boost_deadline == deadline && freq_min_request[0].value == 300);
+    CHECK(cmd("cluster_opp^0^-2 touch_opp^15 cluster_opp^1^-2 duration^0 duration^2000000000 active_time^-1") > 0);
+    CHECK(touch_boost_opp == 15 && boost_opp_cluster[0] == 2 && boost_opp_cluster[1] == -1);
+    CHECK(boost_duration == 2000 && active_time == 0);
+    event(TOUCH_DOWN); /* Old input must be discarded even when final enable=1. */
+    CHECK(cmd("enable^0 enable^1") > 0);
+    drain(); CHECK(enable == 1 && !touch_pending && !boost_active && !touch_timer.armed);
+    CHECK(!freq_min_request[0].value && !freq_min_request[1].value);
+    event(TOUCH_DOWN); drain(); CHECK(boost_active && freq_min_request[0].value == 300);
+    CHECK(cmd("enable^-7 enable^0") > 0 && !enable && !boost_active && !touch_timer.armed);
+    CHECK(cmd("enable^-7") > 0 && enable == 1);
+    teardown();
+}
 static void verify_failure_cleanup(void) {
     CHECK(!allocations_live && !qos_live && !policy_refs && !workqueue_live && !proc_live);
     CHECK(!freq_min_request && !policy_num && !touch_wq);
@@ -239,6 +340,8 @@ int main(void) {
     test_stale_timeout(); test_parser_and_units(); test_input_connections();
 #ifdef FIXED_NATIVE
     test_init_failures(); test_event_stress();
+    test_running_work_and_callback();
+    test_counted_input_rejection(); test_transactional_batches();
 #endif
     printf("%d checks, %d failures; native C, deterministic mocked kernel APIs\n", checks, failures);
     return failures ? 1 : 0;

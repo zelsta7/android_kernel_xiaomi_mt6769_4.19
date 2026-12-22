@@ -49,6 +49,7 @@ enum pm_qos_req_action { PM_QOS_ADD_REQ, PM_QOS_UPDATE_REQ, PM_QOS_REMOVE_REQ };
 struct freq_qos_request { struct plist_node pnode; struct freq_constraints *qos; enum freq_qos_req_type type; };
 static int freq_qos_request_active(struct freq_qos_request *r) { return !!r->qos; }
 static int qos_add_calls, fail_add_at, qos_update_calls, fail_update_at, min_positive_adds;
+static void verify_remove(struct plist_node *node);
 static int pm_qos_update_target(struct pm_qos_constraints *c, struct plist_node *n,
                                enum pm_qos_req_action action, int value, bool unused)
 {
@@ -57,6 +58,7 @@ static int pm_qos_update_target(struct pm_qos_constraints *c, struct plist_node 
     if (action == PM_QOS_UPDATE_REQ && ++qos_update_calls == fail_update_at) return -EIO;
     int old = c->target_value;
     if (action == PM_QOS_REMOVE_REQ) {
+        verify_remove(n);
         struct plist_node **it = &c->head;
         while (*it && *it != n) it = &(*it)->next;
         assert(*it == n);
@@ -141,19 +143,66 @@ struct file_operations {
     ssize_t (*write)(struct file *, const char *, size_t, loff_t *);
 };
 #define PROC_FOPS_RW(name) static const struct file_operations perfmgr_ ## name ## _proc_fops = { .write = perfmgr_ ## name ## _proc_write }
-struct proc_dir_entry { int unused; };
-static struct proc_dir_entry root_test;
-static struct proc_dir_entry *perfmgr_legacy_root = &root_test, *perfmgr_cpu_ctrl_root = &root_test;
-static int proc_calls, proc_live, fail_proc_at;
+struct proc_dir_entry {
+    bool live;
+    struct proc_dir_entry *parent;
+    const struct file_operations *fops;
+};
+static struct proc_dir_entry roots_test[2], procs_test[16];
+static struct proc_dir_entry *perfmgr_legacy_root = &roots_test[0], *perfmgr_cpu_ctrl_root = &roots_test[1];
+static int proc_calls, proc_live, fail_proc_at, proc_drains;
 static void verify_ready(void);
+static void simulate_rundown(const struct file_operations *fops);
+static struct proc_dir_entry *new_proc(struct proc_dir_entry *parent, const struct file_operations *fops)
+{
+    verify_ready();
+    if (++proc_calls == fail_proc_at) return NULL;
+    for (size_t i = 0; i < ARRAY_SIZE(procs_test); i++) if (!procs_test[i].live) {
+        procs_test[i] = (struct proc_dir_entry) { .live = true, .parent = parent, .fops = fops };
+        proc_live++;
+        return &procs_test[i];
+    }
+    abort();
+}
 static struct proc_dir_entry *proc_mkdir(const char *name, void *parent)
-{ (void)name; (void)parent; verify_ready(); if (++proc_calls == fail_proc_at) return NULL; proc_live++; return &root_test; }
+{ (void)name; return new_proc(parent, NULL); }
 static struct proc_dir_entry *proc_create(const char *name, int mode, void *parent, const struct file_operations *fops)
-{ (void)name; (void)mode; (void)parent; (void)fops; verify_ready(); if (++proc_calls == fail_proc_at) return NULL; proc_live++; return &root_test; }
-static void proc_remove(struct proc_dir_entry *p) { (void)p; assert(proc_live); proc_live--; }
+{ (void)name; (void)mode; assert(parent); return new_proc(parent, fops); }
+static void proc_remove(struct proc_dir_entry *p)
+{
+    if (!p) return;
+    assert(p->live);
+    for (size_t i = 0; i < ARRAY_SIZE(procs_test); i++)
+        if (procs_test[i].live && procs_test[i].parent == p) proc_remove(&procs_test[i]);
+    if (p->fops) { simulate_rundown(p->fops); proc_drains++; }
+    p->live = false;
+    proc_live--;
+}
+static void remove_all_procs(void)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(procs_test); i++)
+        if (procs_test[i].live) proc_remove(&procs_test[i]);
+}
 
 #include "driver.inc"
 
+static void verify_remove(struct plist_node *node)
+{
+    for (int p = 0; p < CLUSTER_MAX; p++)
+        if (node == &freq_min_request[p].pnode || node == &freq_max_request[p].pnode)
+            assert(!proc_live); /* All callbacks drained before driver QoS release. */
+}
+static void simulate_rundown(const struct file_operations *fops)
+{
+    verify_ready();
+    /* An in-flight callback may still write while proc_remove waits for it. */
+    if (fops == &perfmgr_perfserv_freq_proc_fops)
+        assert(fops->write(NULL, "0 100000 0", 10, NULL) == 10);
+    else {
+        struct seq_file m = {0};
+        assert(!perfmgr_perfserv_freq_pair_proc_show(&m, NULL) && m.used);
+    }
+}
 static void verify_ready(void)
 {
     assert(policy_num > 0);
@@ -165,7 +214,7 @@ static void verify_ready(void)
 }
 static void check_clean(void)
 {
-    assert(!policy_num && !allocations);
+    assert(!policy_num && !allocations && !proc_live);
     for (int p = 0; p < 10; p++) {
         assert(!opp_table[p] && !opp_count[p]);
         assert(!freq_qos_request_active(&freq_min_request[p]));
@@ -180,6 +229,7 @@ static void check_clean(void)
 }
 static void setup(int num, bool interleaved)
 {
+    remove_all_procs();
     phcc_cleanup_policies();
     check_clean();
     memset(policies_test, 0, sizeof(policies_test));
@@ -205,7 +255,8 @@ static void setup(int num, bool interleaved)
     }
     alloc_calls = fail_alloc_at = qos_add_calls = fail_add_at = 0;
     qos_update_calls = fail_update_at = min_positive_adds = 0;
-    proc_calls = proc_live = fail_proc_at = 0;
+    proc_calls = proc_live = fail_proc_at = proc_drains = 0;
+    perfmgr_legacy_root = &roots_test[0]; perfmgr_cpu_ctrl_root = &roots_test[1];
 }
 static ssize_t pair(const char *s) { return perfmgr_perfserv_freq_pair_proc_write(NULL, s, strlen(s), NULL); }
 static ssize_t core(const char *s) { return perfmgr_perfserv_freq_proc_write(NULL, s, strlen(s), NULL); }
@@ -240,9 +291,16 @@ static void test_init(void)
         assert(powerhal_cpu_ctrl_init() == -EIO && !proc_calls);
         check_clean();
     }
-    for (int fail = 1; fail <= 2; fail++) {
+    for (int fail = 1; fail <= 4; fail++) {
         setup(2, true); fail_proc_at = fail;
         assert(powerhal_cpu_ctrl_init() == -ENOMEM && !proc_live);
+        assert(proc_drains == (fail > 2 ? fail - 2 : 0));
+        check_clean();
+    }
+    for (int parent = 0; parent < 2; parent++) {
+        setup(2, true);
+        if (parent) perfmgr_cpu_ctrl_root = NULL; else perfmgr_legacy_root = NULL;
+        assert(powerhal_cpu_ctrl_init() == -ENOMEM && !proc_calls);
         check_clean();
     }
     setup(0, false); assert(powerhal_cpu_ctrl_init() == -ENODEV && !proc_calls); check_clean();
@@ -267,7 +325,7 @@ static void test_init(void)
     assert(min_positive_adds == 1 && qos_add_calls == 4);
     assert(freq_qos_request_active(&freq_max_request[0]));
     assert(freq_qos_remove_request(&other) >= 0);
-    puts("PASS init: contiguous/interleaved/unmapped topology, positive min add, every OPP allocation/add failure, no-policy, missing/empty table, 10/>10 policies, proc publication/unwind");
+    puts("PASS init: topology, positive min add, allocation/add failures, missing/empty/excess policies, all four mandatory proc failures, both absent vendor parents; callbacks drain before QoS/table unwind");
 }
 static void test_writes(void)
 {
@@ -371,7 +429,7 @@ static void test_concurrency_and_fuzz(void)
 int main(void)
 {
     test_init(); test_writes(); test_rollback(); test_independence(); test_concurrency_and_fuzz();
-    phcc_cleanup_policies(); check_clean();
+    remove_all_procs(); phcc_cleanup_policies(); check_clean();
     puts("ALL TESTS PASSED (userspace extraction, not hardware validation)");
     return 0;
 }

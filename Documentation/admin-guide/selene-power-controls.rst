@@ -27,8 +27,13 @@ not accept the policy-pair stream. Vendor access to one alias does not imply
 SELinux access to another.
 
 Request setup accepts both nonnegative success results from freq_qos. Failed
-initialization unwinds requests and tables before exposing controls. Dynamic
-policy removal/enrollment is outside this driver's supported lifetime model.
+initialization unwinds requests and tables. Both vendor policy-pair aliases
+are required, along with their non-NULL parent directories; the distinct
+``cpu min max`` node is not a fallback protocol. If publication of any required
+node fails, all this driver's previously published nodes are removed and their
+active callbacks drained before releasing any request or table. No partially
+usable driver is reported as initialized. Dynamic policy removal/enrollment is
+outside this driver's supported lifetime model.
 
 Touch boost
 -----------
@@ -38,6 +43,22 @@ QoS operations run on an ordered workqueue, not in the input callback.
 One absolute monotonic deadline controls timer expiry and release. Changing
 duration affects the next boost, not an already-armed deadline. Disable and
 one-shot force-stop discard pending old input without blocking later touches.
+
+Each usrtch write is validated against a private configuration snapshot before
+any mutation. An invalid later command rejects the entire batch, including any
+earlier disable, without releasing a boost or discarding pending input. Valid
+commands resolve in stream order, including common-OPP resets and per-cluster
+overrides. A valid disable followed by re-enable in one batch still releases
+the old boost and discards pending old input. Configuration snapshot/commit,
+standalone legacy writers, workers and combined readback share the boost mutex;
+none can observe a partially applied configuration batch. This does not imply
+atomic hardware transitions or prevent a later independent writer or new input.
+
+CPU and touch textual writes reject NUL bytes anywhere within the supplied
+write count, including an explicitly counted terminal NUL. The selected native
+vendor's C-string writers pass strlen, not strlen+1, and its C++ string writer
+passes the string size. The kernel appends its own terminator. Hidden bytes
+after a NUL are therefore never silently accepted as part of a successful write.
 
 The usrtch interface's ``duration`` value is nanoseconds, converted to bounded
 milliseconds. The standalone boost_duration control is already milliseconds.
@@ -74,6 +95,11 @@ Regression tests
 Standalone host suites live under tools/testing/selftests in
 ``mediatek_powerhal``, ``mediatek_touch_boost`` and ``mediatek_schedutil``.
 They extract production C bodies at test time and use explicitly documented
-host API doubles. ASan/UBSan are required; the CPU suite offers optional TSan.
+host API doubles. ASan/UBSan are required; CPU and threaded touch-configuration
+suites offer optional TSan. Touch tests include malformed counted buffers,
+all-or-nothing invalid batches, ordered valid batches and concurrent batch/legacy
+configuration writes. CPU tests fault all required proc publications and model
+callback rundown before request removal; real procfs draining still needs kernel
+runtime validation.
 These tests do not replace kernel lockdep/KCSAN, runtime SELinux/DAC checks,
 hotplug/governor-switch tests, firmware observation or device frame-time tests.

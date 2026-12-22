@@ -382,31 +382,36 @@ out:
 	return ret < 0 ? ret : 0;
 }
 
-static void __init phcc_create_perfmgr_entries(void)
+static int __init phcc_create_perfmgr_entries(struct proc_dir_entry **legacy,
+					      struct proc_dir_entry **cpu_ctrl)
 {
-	if (!perfmgr_legacy_root) {
-		pr_info("create /proc/perfmgr/legacy failed\n");
-	} else if (!proc_create("perfserv_freq", 0644, perfmgr_legacy_root,
-			&perfmgr_perfserv_freq_pair_proc_fops)) {
+	*legacy = proc_create("perfserv_freq", 0644, perfmgr_legacy_root,
+			      &perfmgr_perfserv_freq_pair_proc_fops);
+	if (!*legacy) {
 		pr_info("create /proc/perfmgr/legacy/perfserv_freq failed\n");
+		return -ENOMEM;
 	}
 
-	if (!perfmgr_cpu_ctrl_root) {
-		pr_info("create /proc/perfmgr/boost_ctrl/cpu_ctrl failed\n");
-	} else if (!proc_create("perfserv_freq", 0644,
-			perfmgr_cpu_ctrl_root,
-			&perfmgr_perfserv_freq_pair_proc_fops)) {
+	*cpu_ctrl = proc_create("perfserv_freq", 0644, perfmgr_cpu_ctrl_root,
+				&perfmgr_perfserv_freq_pair_proc_fops);
+	if (!*cpu_ctrl) {
 		pr_info("create /proc/perfmgr/boost_ctrl/cpu_ctrl/perfserv_freq failed\n");
+		return -ENOMEM;
 	}
+	return 0;
 }
 
 static int __init powerhal_cpu_ctrl_init(void)
 {
 	struct proc_dir_entry *dir;
+	struct proc_dir_entry *legacy = NULL, *cpu_ctrl = NULL;
 	int i, ret;
 
 	for (i = 0; i < CORE_MAX; i++)
 		cpu_mapping_policy[i] = -1;
+	/* Never publish these required aliases at the proc root by accident. */
+	if (!perfmgr_legacy_root || !perfmgr_cpu_ctrl_root)
+		return -ENOMEM;
 
 	ret = phcc_init_policies();
 	if (ret) {
@@ -416,21 +421,31 @@ static int __init powerhal_cpu_ctrl_init(void)
 
 	dir = proc_mkdir("powerhal_cpu_ctrl", NULL);
 	if (!dir) {
-		phcc_cleanup_policies();
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_policies;
 	}
 
 	if (!proc_create("perfserv_freq", 0644, dir,
 			 &perfmgr_perfserv_freq_proc_fops)) {
-		proc_remove(dir);
-		phcc_cleanup_policies();
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_proc;
 	}
 
-	phcc_create_perfmgr_entries();
+	ret = phcc_create_perfmgr_entries(&legacy, &cpu_ctrl);
+	if (ret)
+		goto err_proc;
 
 	pr_info("initialized, policies=%d\n", policy_num);
 	return 0;
+
+err_proc:
+	/* proc_remove drains active callbacks; retain QoS/tables until all finish. */
+	proc_remove(cpu_ctrl);
+	proc_remove(legacy);
+	proc_remove(dir);
+err_policies:
+	phcc_cleanup_policies();
+	return ret;
 }
 
 late_initcall_sync(powerhal_cpu_ctrl_init);

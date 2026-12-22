@@ -63,8 +63,11 @@ The harness checks:
 * Contiguous, interleaved and unmapped CPU/policy layouts; full ten-policy
   capacity and rejection above capacity; sorted tables with invalid entries.
 * Every two-policy table-allocation and QoS-add failure; missing/empty tables,
-  no policies, mandatory proc-directory/file failures; complete request,
-  allocation, cached-state and reference unwind before publication.
+  no policies, both absent vendor-alias parents, and all four mandatory proc
+  publication failures (including both policy-pair aliases). Recursive proc
+  teardown models a final in-flight legacy write/alias read, and request removal
+  asserts that no driver proc node remains. Requests, tables, cached state and
+  references fully unwind even after callbacks modify state during teardown.
 * Native QoS add returning **1** for min installation still installs max.
 * Native little-cluster `2000000` upper clamping, signed min/max releases and
   integer extremes; legacy shared-policy core mirrors and zero release.
@@ -86,6 +89,10 @@ and frequency-table helpers, pthread-backed mutexes, and a simplified
 plist/aggregate backend. There are no stubs in production sources. Fault
 injection models an update failing before mutation and a working rollback;
 native QoS entry points themselves are the extracted real implementations.
+The proc mock has distinct parent/child identities and recursive removal; it
+models callback ordering but does not implement real procfs locking or VFS
+active-operation accounting. The driver's two vendor aliases are now required,
+not best-effort substitutes for its distinct legacy `cpu min max` protocol.
 
 The doubles intentionally implement only the paths and inputs under test;
 kernel list internals, actual procfs/user-copy faults, scheduler/notifier

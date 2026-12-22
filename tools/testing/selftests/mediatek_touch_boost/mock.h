@@ -38,8 +38,20 @@ static unsigned int read_duration(unsigned int v) {
     return v;
 }
 #define READ_ONCE(x) __extension__ ({ __typeof__(x) _v = (x); \
-    if ((void *)&(x) == (void *)duration_address) _v = read_duration(_v); _v; })
+    if ((void *)&(x) == (void *)duration_address) { _v = read_duration(_v); } \
+    _v; })
 
+#ifdef THREADED_TEST
+#include <pthread.h>
+typedef pthread_mutex_t spinlock_t;
+struct mutex { pthread_mutex_t lock; };
+#define DEFINE_MUTEX(n) struct mutex n = { PTHREAD_MUTEX_INITIALIZER }
+#define DEFINE_SPINLOCK(n) spinlock_t n = PTHREAD_MUTEX_INITIALIZER
+#define spin_lock_irqsave(p, f) do { (f) = 0; assert(!pthread_mutex_lock(p)); } while (0)
+#define spin_unlock_irqrestore(p, f) do { (void)(f); assert(!pthread_mutex_unlock(p)); } while (0)
+static void mutex_lock(struct mutex *m) { assert(!pthread_mutex_lock(&m->lock)); }
+static void mutex_unlock(struct mutex *m) { assert(!pthread_mutex_unlock(&m->lock)); }
+#else
 typedef int spinlock_t;
 struct mutex { int held; };
 #define DEFINE_MUTEX(n) struct mutex n
@@ -48,6 +60,7 @@ struct mutex { int held; };
 #define spin_unlock_irqrestore(p, f) do { (void)(f); assert(*(p)); *(p) = 0; } while (0)
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = 1; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; }
+#endif
 
 typedef int64_t ktime_t;
 static ktime_t now;
@@ -65,7 +78,8 @@ enum hrtimer_restart { HRTIMER_NORESTART };
 struct hrtimer { enum hrtimer_restart (*function)(struct hrtimer *); bool armed; ktime_t at; };
 static void hrtimer_init(struct hrtimer *t, int clock, int mode) { memset(t, 0, sizeof(*t)); }
 static void hrtimer_start(struct hrtimer *t, ktime_t at, int mode) { t->at = at + (mode == HRTIMER_MODE_REL ? now : 0); t->armed = true; }
-static int hrtimer_try_to_cancel(struct hrtimer *t) { t->armed = false; return 1; }
+static bool timer_callback_running;
+static int hrtimer_try_to_cancel(struct hrtimer *t) { if (timer_callback_running) return -1; t->armed = false; return 1; }
 static int hrtimer_cancel(struct hrtimer *t) { return hrtimer_try_to_cancel(t); }
 
 struct work_struct { void (*fn)(struct work_struct *); bool pending; };
@@ -97,7 +111,8 @@ static void *kcalloc(size_t n, size_t size, int flags) {
 static void *kzalloc(size_t size, int flags) { return kcalloc(1, size, flags); }
 static void kfree(void *p) { if (p) { allocations_live--; free(p); } }
 static void free_page(unsigned long p) { free((void *)p); }
-static int copy_from_user(void *to, const void *from, size_t n) { memcpy(to, from, n); return 0; }
+static bool fail_copy;
+static int copy_from_user(void *to, const void *from, size_t n) { if (fail_copy) return 1; memcpy(to, from, n); return 0; }
 static char *strim(char *p) {
     char *end; while (*p && strchr(" \t\r\n", *p)) p++;
     end = p + strlen(p); while (end > p && strchr(" \t\r\n", end[-1])) *--end = 0; return p;
@@ -108,7 +123,13 @@ static int kstrtoll(const char *p, int base, long long *v) {
     *v = val; return 0;
 }
 static int kstrtoint(const char *p, int base, int *v) { long long n; if (kstrtoll(p, base, &n) || n < INT_MIN || n > INT_MAX) return -EINVAL; *v = n; return 0; }
-static char *perfmgr_copy_from_user_for_proc(const char *p, size_t cnt) { if (!cnt || cnt >= 4096) return NULL; return strndup(p, cnt); }
+static char *perfmgr_copy_from_user_for_proc(const char *p, size_t cnt) {
+    if (cnt >= 4096) return NULL;
+    char *buf = malloc(cnt + 1); assert(buf);
+    if (copy_from_user(buf, p, cnt)) { free(buf); return NULL; }
+    buf[cnt] = 0;
+    return buf;
+}
 static void sort(void *p, size_t n, size_t size, int (*cmp)(const void *, const void *), void *swap) { qsort(p, n, size, cmp); }
 
 typedef struct { unsigned int bits; } cpumask_t;
@@ -137,7 +158,12 @@ static int freq_qos_add_request(struct freq_constraints *c, struct freq_qos_requ
     qos_calls++; if (qos_fail_at == qos_calls) return -ENOMEM;
     assert(!r->added); r->added = true; r->value = value; r->policy_id = c->id; qos_live++; return qos_success;
 }
-static int freq_qos_update_request(struct freq_qos_request *r, int value) { assert(r && r->added); r->value = value; return 1; }
+static void (*qos_update_hook)(void);
+static int freq_qos_update_request(struct freq_qos_request *r, int value) {
+    assert(r && r->added); r->value = value;
+    if (qos_update_hook) { void (*hook)(void) = qos_update_hook; qos_update_hook = NULL; hook(); }
+    return 1;
+}
 static int freq_qos_remove_request(struct freq_qos_request *r) { assert(r->added); r->added = false; qos_live--; return 1; }
 
 #define BITS_PER_ULONG (sizeof(unsigned long) * CHAR_BIT)
