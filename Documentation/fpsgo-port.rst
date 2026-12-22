@@ -2,12 +2,13 @@ Selene FPSGO development branch
 ==============================
 
 Current review is **not activation-ready**. Targeted component compilation/LTO
-is authorized and native-publication CFI checks now pass. Full kernel link
-still waits for parent FINAL patches plus KSU import; packaging/device actions
-wait for parent review. Eventual FPSGO artifact is **boot-ksu only**.
-The parent branch is ``eternal-optimisations``; its rename is not release.
-Earlier observations and current user-reported progress are not final source
-parity. KSU/scheduler final handoff and parent reconciliation remain pending.
+and native-publication CFI checks pass, including the parent rerun on the merged
+working source. The verified baseline merge is committed; current acceptance
+and limitations are in ``review-20261222/MERGED-ACCEPTANCE.md``. Full kernel
+link, matching vendor packaging and device tests remain separate gates.
+The FPSGO artifact is **boot-ksu only**, on ``eternal-optimised-fpsgo``.
+The parent baseline branch is ``eternal-optimisations``; publication is not a
+claim of bootability, activation readiness or measured performance improvement.
 The earlier isolated build was stopped and its partial output preserved.
 The old donor-only checker still fails, but component links containing the
 real native callback-publication glue and consumers pass without bypasses.
@@ -17,12 +18,11 @@ below are historical/reproduction documentation, not authorization for a stale
 full kernel link. See ``review-20261222/CURRENT-IMPLEMENTATION.md`` for the
 later targeted-link results, source safeguards and separate vendor proposal.
 
-**No full build yet.** User authorizes parent publication of the verified FPSGO
-source snapshot; parent alone preserves all work, creates/commits/merges/pushes
-the new test branch. This is not authorization for agent-side Git mutation or
-build/package/device work. The fourth FPSGO+KSU config candidate is two-pass
-idempotent with only two added FPSGO symbols; final-source re-resolution remains
-required. See ``review-20261222/CONFIG-PREPARATION.md`` and
+**No final full build yet.** The parent has published the reviewed test branch
+without rewriting the historical remote branch. The fourth FPSGO+KSU config is
+two-pass idempotent with only two added FPSGO symbols; every actual build must
+still retain those approved resolved bytes. See
+``review-20261222/CONFIG-PREPARATION.md`` and
 ``review-20261222/REMOTE-TESTS.md`` for exact config and runnable-test scope.
 
 The reviewed branch retains the complete optimized baseline at
