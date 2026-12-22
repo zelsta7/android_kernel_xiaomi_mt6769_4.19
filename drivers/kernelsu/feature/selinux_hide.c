@@ -31,7 +31,10 @@
  */
 
 // enabled by default
-static bool ksu_selinux_hide_enabled __read_mostly = true;
+bool ksu_selinux_hide_enabled __read_mostly = true;
+bool ksu_avc_spoof_enabled __read_mostly = true;
+u32 su_sid __read_mostly;
+u32 priv_app_sid __read_mostly;
 
 // selinux_setprocattr handler
 static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *value, size_t size)
@@ -235,7 +238,7 @@ extern struct selinux_state selinux_state;
 #define ksu_selinux_kernel_status_page() selinux_kernel_status_page()
 #endif
 
-static struct page *ksu_fake_status_page __read_mostly = nullptr;
+struct page *ksu_fake_status_page __read_mostly = nullptr;
 static int ksu_prepare_fake_status_page()
 {
 	struct page *real_page = ksu_selinux_kernel_status_page();
@@ -375,11 +378,36 @@ page_ok:
 
 	// selinux_setprocattr hook init is on lsm.
 	
-	// downstream/slow_avc_audit_defs.h
-	ksu_init_slow_avc_audit_hook();
-
 	return 0;
 }
+
+void ksu_avc_spoof_late_init(void)
+{
+	static bool initialized;
+	if (!initialized) {
+		initialized = true;
+		ksu_init_slow_avc_audit_hook();
+	}
+}
+
+static int avc_spoof_feature_get(u64 *value)
+{
+	*value = READ_ONCE(ksu_avc_spoof_enabled);
+	return 0;
+}
+
+static int avc_spoof_feature_set(u64 value)
+{
+	WRITE_ONCE(ksu_avc_spoof_enabled, value != 0);
+	return 0;
+}
+
+static const struct ksu_feature_handler avc_spoof_handler = {
+	.feature_id = KSU_FEATURE_AVC_SPOOF,
+	.name = "avc_spoof",
+	.get_handler = avc_spoof_feature_get,
+	.set_handler = avc_spoof_feature_set,
+};
 
 static int selinux_hide_feature_get(u64 *value)
 {
@@ -414,6 +442,8 @@ static const struct ksu_feature_handler selinux_hide_handler = {
 
 void __init ksu_selinux_hide_init()
 {
+	if (ksu_register_feature_handler(&avc_spoof_handler))
+		pr_err("Failed to register avc_spoof feature handler\n");
 	ksu_selinux_hide_alloc_hazptr_slot();
 
 	// we init this on a kthread
@@ -426,6 +456,7 @@ void __init ksu_selinux_hide_init()
 
 void __exit ksu_selinux_hide_exit()
 {
+	ksu_unregister_feature_handler(KSU_FEATURE_AVC_SPOOF);
 	ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
 }
 

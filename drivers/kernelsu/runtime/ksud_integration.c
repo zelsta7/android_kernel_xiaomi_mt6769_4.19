@@ -23,8 +23,8 @@ static const char KERNEL_SU_RC[] =
 
 static void stop_init_rc_hook();
 
-static bool ksu_vfs_read_hook __read_mostly = true;
-static bool ksu_input_hook __read_mostly = true;
+bool ksu_vfs_read_hook __read_mostly = true;
+bool ksu_input_hook __read_mostly = true;
 
 #ifdef KSU_CAN_USE_JUMP_LABEL
 DEFINE_STATIC_KEY_TRUE(ksud_vfs_read_key);
@@ -495,32 +495,43 @@ void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_pt
 }
 #endif
 
-static bool safe_mode_flag = false;
+static unsigned int vol_up_cnt;
+static unsigned int vol_down_cnt;
 #define VOLUME_PRESS_THRESHOLD_COUNT 3
+bool ksu_is_fastbootd_requested(void)
+{
+	return !READ_ONCE(ksu_boot_completed) &&
+		READ_ONCE(vol_up_cnt) >= VOLUME_PRESS_THRESHOLD_COUNT;
+}
+
 bool ksu_is_safe_mode()
 {
-	// don't need to check again, userspace may call multiple times
 	static bool already_checked = false;
+	static bool safe_mode;
+	if (ksu_late_loaded)
+		return false;
 	if (already_checked)
-		return true;
+		return safe_mode;
 
 	// stop hook first!
 	ksu_stop_input_hook_runtime();
 
-	if (!safe_mode_flag)
-		return false;
-		
-	pr_info("volume keys pressed max times, safe mode detected!\n");
+	safe_mode = READ_ONCE(vol_down_cnt) >= VOLUME_PRESS_THRESHOLD_COUNT;
 	already_checked = true;
-	return true;
+	if (safe_mode)
+		pr_info("Volume down rescue: safe mode detected\n");
+	return safe_mode;
 }
+
+static void ksu_stop_input_work_fn(struct work_struct *work)
+{
+	ksu_stop_input_hook_runtime();
+}
+static DECLARE_WORK(ksu_stop_input_work, ksu_stop_input_work_fn);
 
 static void vol_detector_event(struct input_handle *handle, unsigned int type, unsigned int code, int value)
 {
-	static int vol_up_cnt = 0;
-	static int vol_down_cnt = 0;
-
-	if (!value)
+	if (!READ_ONCE(ksu_input_hook) || value != 1)
 		return;
 	
 	if (type != EV_KEY)
@@ -528,15 +539,12 @@ static void vol_detector_event(struct input_handle *handle, unsigned int type, u
 	
 	if (code == KEY_VOLUMEDOWN) {
 		vol_down_cnt++;
-		pr_info("KEY_VOLUMEDOWN press detected!\n");
 	}
 
 	if (code == KEY_VOLUMEUP) {
 		vol_up_cnt++;
-		pr_info("KEY_VOLUMEUP press detected!\n");
 	}
 
-	pr_info("volume_pressed_count: vol_up: %d vol_down: %d\n", vol_up_cnt, vol_down_cnt);
 
 	/*
 	 * on upstream we call stop_input_hook() here but this is causing issues
@@ -545,10 +553,8 @@ static void vol_detector_event(struct input_handle *handle, unsigned int type, u
 	 * since unregging is done anyway on ksu_is_safe_mode() or on_post_fs_data() we just dont bother.
 	 *
 	 */
-	if (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT || vol_down_cnt >= VOLUME_PRESS_THRESHOLD_COUNT) {
-		pr_info("volume keys pressed max times, safe mode detected!\n");
-		safe_mode_flag = true;
-	}
+	if (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT)
+		schedule_work(&ksu_stop_input_work);
 }
 
 static int vol_detector_connect(struct input_handler *handler, struct input_dev *dev,
@@ -678,8 +684,7 @@ static void stop_init_rc_hook()
 
 static void ksu_stop_input_hook_runtime()
 {
-	if (!ksu_input_hook) { return; }
-	ksu_input_hook = false;
+	if (!xchg(&ksu_input_hook, false)) { return; }
 	pr_info("stop input_hook\n");
 	
 	vol_detector_exit();

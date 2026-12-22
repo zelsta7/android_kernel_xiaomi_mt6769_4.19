@@ -1,3 +1,5 @@
+#include "../feature/dynamic_manager.h"
+
 struct sdesc {
 	struct shash_desc shash;
 	char ctx[];
@@ -48,19 +50,28 @@ static int ksu_sha256(const unsigned char *data, unsigned int datalen, unsigned 
 	return ret;
 }
 
-static bool read_exact(struct file *fp, void *buffer, size_t size, loff_t *pos, loff_t end)
+static bool read_exact(struct file *fp, void *buffer, size_t size, loff_t *pos, loff_t end,
+		       int *error)
 {
+	ssize_t ret;
+
 	if (*pos < 0 || *pos > end || size > (size_t)(end - *pos))
 		return false;
 
-	return kernel_read(fp, buffer, size, pos) == (ssize_t)size;
+	ret = kernel_read(fp, buffer, size, pos);
+	if (ret < 0)
+		*error = ret;
+	else if (ret != (ssize_t)size)
+		*error = -EIO; /* File changed or read failed inside its known bounds. */
+	return ret == (ssize_t)size;
 }
 
-static bool read_length_prefixed_end(struct file *fp, loff_t *pos, loff_t container_end, loff_t *value_end)
+static bool read_length_prefixed_end(struct file *fp, loff_t *pos, loff_t container_end,
+				    loff_t *value_end, int *error)
 {
 	u32 length;
 
-	if (!read_exact(fp, &length, sizeof(length), pos, container_end))
+	if (!read_exact(fp, &length, sizeof(length), pos, container_end, error))
 		return false;
 	if (length > INT_MAX || length > (u64)(container_end - *pos))
 		return false;
@@ -73,70 +84,60 @@ struct ksu_manager_certificate {
 	unsigned int size;
 	const char *sha256;
 	enum ksu_manager_type type;
+	u8 signature_index;
 };
 
 static const struct ksu_manager_certificate manager_certificates[] = {
-	// dummy.keystore
-	{ 0x363, "4359c171f32543394cbc23ef908c4bb94cad7c8087002ba164c8230948c21549", KSU_MANAGER_XXSU },
 	// tiann/KernelSU
-	{ EXPECTED_SIZE, EXPECTED_HASH, KSU_MANAGER_XXSU },
-	// KOWX712/KernelSU
-	{ 0x375, "484fcba6e6c43b1fb09700633bf2fb4758f13cb0b2f4457b80d075084b26c588", KSU_MANAGER_XXSU },
-	// midori01/KernelSU
-	{ 0x368, "b9ee6759de4794f954883458b722b97ae6527cb7709a051db9a2348c0eea1e42", KSU_MANAGER_XXSU },
+	{ EXPECTED_SIZE, EXPECTED_HASH, KSU_MANAGER_OFFICIAL, KSU_SIGNATURE_INDEX_OFFICIAL },
 	// KernelSU-Next/KernelSU-Next
-	{ 0x3e6, "79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7", KSU_MANAGER_KSUN },
-	// RapliVx/KernelSU (MamboSU)
-	{ 0x384, "a9462b8b98ea1ca7901b0cbdcebfaa35f0aa95e51b01d66e6b6d2c81b97746d8", KSU_MANAGER_XXSU },
+	{ EXPECTED_SIZE_KSUN, EXPECTED_HASH_KSUN, KSU_MANAGER_KSUN, KSU_SIGNATURE_INDEX_KSUN },
 	// Baka-SU/BakaSU (ReSukiSU release signing key)
-	{ 0x377, "d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64", KSU_MANAGER_BKSU },
-	// LyraVoid/FinaSU
-	{ 0x2cc, "2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458", KSU_MANAGER_FINASU },
-	// KazeSU/KazeSU
-	{ 0x51c, "d91ed440459ff575f9bbdb0b294f8d679b1591a37538aafcf1d0073da5dbe968", KSU_MANAGER_KAZESU },
-	// SukiSU-Ultra/SukiSU-Nova
-	{ 0x35c, "947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef", KSU_MANAGER_SUKISU },
+	{ EXPECTED_SIZE_BAKASU, EXPECTED_HASH_BAKASU, KSU_MANAGER_BKSU, KSU_SIGNATURE_INDEX_BAKASU },
 };
 
-static enum ksu_manager_type check_block(struct file *fp, loff_t *pos, loff_t block_end)
+static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, u8 *matched_index,
+			int *error)
 {
 	loff_t signers_end, signer_end, signed_data_end, digests_end, certificates_end;
 	u32 certificate_size;
 
 	// v2 block: signers sequence -> first signer -> signed data -> digests
-	if (!read_length_prefixed_end(fp, pos, block_end, &signers_end) ||
-		!read_length_prefixed_end(fp, pos, signers_end, &signer_end) ||
-		!read_length_prefixed_end(fp, pos, signer_end, &signed_data_end) ||
-		!read_length_prefixed_end(fp, pos, signed_data_end, &digests_end))
-		return KSU_MANAGER_UNKNOWN;
+	if (!read_length_prefixed_end(fp, pos, block_end, &signers_end, error) ||
+	    !read_length_prefixed_end(fp, pos, signers_end, &signer_end, error) ||
+	    !read_length_prefixed_end(fp, pos, signer_end, &signed_data_end, error) ||
+	    !read_length_prefixed_end(fp, pos, signed_data_end, &digests_end, error))
+		return false;
 
 	// Android validates every signer. Only single-signer manager APKs are trusted.
 	if (signer_end != signers_end || signers_end != block_end)
-		return KSU_MANAGER_UNKNOWN;
+		return false;
 
 	*pos = digests_end;
-	if (!read_length_prefixed_end(fp, pos, signed_data_end, &certificates_end) ||
-		!read_exact(fp, &certificate_size, sizeof(certificate_size), pos, certificates_end))
-		return KSU_MANAGER_UNKNOWN;
+	if (!read_length_prefixed_end(fp, pos, signed_data_end, &certificates_end, error) ||
+	    !read_exact(fp, &certificate_size, sizeof(certificate_size), pos, certificates_end, error))
+		return false;
 
 	if (certificate_size > INT_MAX || certificate_size > (u64)(certificates_end - *pos))
-		return KSU_MANAGER_UNKNOWN;
+		return false;
 
-#define CERT_MAX_LENGTH 2048
+#define CERT_MAX_LENGTH 4096
 	if (certificate_size > CERT_MAX_LENGTH) {
 		pr_info("cert length overlimit\n");
-		return KSU_MANAGER_UNKNOWN;
+		return false;
 	}
 
 	char *memory __offstack(CERT_MAX_LENGTH + SHA256_DIGEST_SIZE + SHA256_DIGEST_SIZE * 2 + 1);
 	char *cert = memory;
-	if (!read_exact(fp, cert, certificate_size, pos, certificates_end))
-		return KSU_MANAGER_UNKNOWN;
+	if (!read_exact(fp, cert, certificate_size, pos, certificates_end, error))
+		return false;
 
 	unsigned char *digest = cert + CERT_MAX_LENGTH;
-	if (ksu_sha256(cert, certificate_size, digest)) {
+	int ret = ksu_sha256(cert, certificate_size, digest);
+	if (ret) {
+		*error = ret < 0 ? ret : -EIO;
 		pr_info("sha256 error\n");
-		return KSU_MANAGER_UNKNOWN;
+		return false;
 	}
 
 	char *hash_str = digest + SHA256_DIGEST_SIZE;
@@ -146,31 +147,105 @@ static enum ksu_manager_type check_block(struct file *fp, loff_t *pos, loff_t bl
 	for (size_t i = 0; i < ARRAY_SIZE(manager_certificates); i++) {
 		const struct ksu_manager_certificate *certificate = &manager_certificates[i];
 
-		if (certificate_size == certificate->size && !strcmp(certificate->sha256, hash_str))
-			return certificate->type;
+		if (certificate_size == certificate->size && !strcmp(certificate->sha256, hash_str)) {
+			if (matched_index)
+				*matched_index = certificate->signature_index;
+			return true;
+		}
 	}
-	return KSU_MANAGER_UNKNOWN;
+
+	if (ksu_match_dynamic_manager(certificate_size, hash_str, matched_index))
+		return true;
+
+	return false;
 }
 
-static enum ksu_manager_type check_v2_signature(char *path)
+struct zip_entry_header {
+	uint32_t signature;
+	uint16_t version;
+	uint16_t flags;
+	uint16_t compression;
+	uint16_t mod_time;
+	uint16_t mod_date;
+	uint32_t crc32;
+	uint32_t compressed_size;
+	uint32_t uncompressed_size;
+	uint16_t file_name_length;
+	uint16_t extra_field_length;
+} __attribute__((packed));
+
+// This is a necessary but not sufficient condition, but it is enough for us
+static bool has_v1_signature_file(struct file *fp, loff_t prefix_end, int *error)
+{
+	struct zip_entry_header header;
+	const char MANIFEST[] = "META-INF/MANIFEST.MF";
+
+	loff_t pos = 0;
+
+	/* Stop at the already-known signing-block boundary, not at an I/O EOF. */
+	while (pos < prefix_end) {
+		if (prefix_end - pos < sizeof(header)) {
+			*error = -EIO;
+			return false;
+		}
+		if (!read_exact(fp, &header, sizeof(header), &pos, prefix_end, error))
+			return false;
+		if (header.signature != 0x04034b50) {
+			// ZIP magic: 'PK'
+			return false;
+		}
+		u64 remaining = (u64)header.file_name_length + header.extra_field_length +
+				header.compressed_size;
+		if (remaining > (u64)(prefix_end - pos)) {
+			*error = -EIO;
+			return false;
+		}
+		// Read the entry file name
+		if (header.file_name_length == sizeof(MANIFEST) - 1) {
+			char fileName[sizeof(MANIFEST)];
+			if (!read_exact(fp, fileName, header.file_name_length, &pos, prefix_end, error))
+				return false;
+			fileName[header.file_name_length] = '\0';
+
+			// Check if the entry matches META-INF/MANIFEST.MF
+			if (strncmp(MANIFEST, fileName, sizeof(MANIFEST) - 1) == 0) {
+				return true;
+			}
+		} else {
+			// Skip the entry file name
+			pos += header.file_name_length;
+		}
+
+		// Skip to the next entry
+		pos += header.extra_field_length + header.compressed_size;
+	}
+
+	return false;
+}
+
+static bool check_v2_signature(char *path, u8 *signature_index, int *error)
 {
 	unsigned char buffer[0x10] = { 0 };
 	u32 cd_offset, cd_size;
 	u32 zip64_locator_magic;
 	u64 size_of_block, size_of_block_at_head;
 
-	loff_t pos, pairs_end, file_size, eocd_offset;
+	loff_t pos, pairs_end, file_size, eocd_offset, signing_block_start;
 
-	enum ksu_manager_type manager_type = KSU_MANAGER_UNKNOWN;
+	bool v2_signing_valid = false;
+	u8 matched_index = KSU_SIGNATURE_INDEX_DYNAMIC_MANAGER;
 	int v2_signing_blocks = 0;
 
 	int i;
 
 	struct path kpath;
-	if (kern_path(path, 0, &kpath))
-		return KSU_MANAGER_UNKNOWN;
+	int ret = kern_path(path, 0, &kpath);
+	if (ret) {
+		*error = ret;
+		return false;
+	}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0) 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
 	if (inode_is_locked(kpath.dentry->d_inode))
 #else
 	if (mutex_is_locked(&kpath.dentry->d_inode->i_mutex))
@@ -178,7 +253,8 @@ static enum ksu_manager_type check_v2_signature(char *path)
 	{
 		pr_info("%s: inode is locked for %s\n", __func__, path);
 		path_put(&kpath);
-		return KSU_MANAGER_UNKNOWN;
+		*error = -EAGAIN;
+		return false;
 	}
 
 	path_put(&kpath);
@@ -186,23 +262,26 @@ static enum ksu_manager_type check_v2_signature(char *path)
 	struct file *fp = ksu_filp_open_nonotify(path, O_RDONLY | O_NOATIME);
 	if (IS_ERR(fp)) {
 		pr_err("open %s error.\n", path);
-		return KSU_MANAGER_UNKNOWN;
+		*error = PTR_ERR(fp);
+		return false;
 	}
 
 	file_size = vfs_llseek(fp, 0, SEEK_END);
-	if (file_size < 0)
+	if (file_size < 0) {
+		*error = file_size;
 		goto clean;
+	}
 
 	// https://en.wikipedia.org/wiki/Zip_(file_format)#End_of_central_directory_record_(EOCD)
 	for (i = 0;; ++i) {
 		unsigned short comment_size;
 		u32 magic;
 		pos = file_size - i - 2;
-		if (!read_exact(fp, &comment_size, sizeof(comment_size), &pos, file_size))
+		if (!read_exact(fp, &comment_size, sizeof(comment_size), &pos, file_size, error))
 			goto clean;
 		if (comment_size == i) {
 			pos -= 22;
-			if (!read_exact(fp, &magic, sizeof(magic), &pos, file_size))
+			if (!read_exact(fp, &magic, sizeof(magic), &pos, file_size, error))
 				goto clean;
 			if (magic == 0x06054b50) {
 				eocd_offset = pos - sizeof(magic);
@@ -218,7 +297,7 @@ static enum ksu_manager_type check_v2_signature(char *path)
 	// reject ZIP64 before looking for a signing block
 	if (eocd_offset >= 20) {
 		pos = eocd_offset - 20;
-		if (!read_exact(fp, &zip64_locator_magic, sizeof(zip64_locator_magic), &pos, file_size))
+		if (!read_exact(fp, &zip64_locator_magic, sizeof(zip64_locator_magic), &pos, file_size, error))
 			goto clean;
 		if (zip64_locator_magic == 0x07064b50)
 			goto clean;
@@ -226,10 +305,10 @@ static enum ksu_manager_type check_v2_signature(char *path)
 
 	pos = eocd_offset + 12;
 	// size of central directory
-	if (!read_exact(fp, &cd_size, sizeof(cd_size), &pos, file_size))
+	if (!read_exact(fp, &cd_size, sizeof(cd_size), &pos, file_size, error))
 		goto clean;
 	// offset of central directory
-	if (!read_exact(fp, &cd_offset, sizeof(cd_offset), &pos, file_size))
+	if (!read_exact(fp, &cd_offset, sizeof(cd_offset), &pos, file_size, error))
 		goto clean;
 	if ((u64)cd_offset > (u64)eocd_offset || (u64)cd_size != (u64)eocd_offset - cd_offset)
 		goto clean;
@@ -239,9 +318,9 @@ static enum ksu_manager_type check_v2_signature(char *path)
 	pairs_end = (loff_t)cd_offset - 0x18;
 	pos = pairs_end;
 
-	if (!read_exact(fp, &size_of_block, sizeof(size_of_block), &pos, cd_offset))
+	if (!read_exact(fp, &size_of_block, sizeof(size_of_block), &pos, cd_offset, error))
 		goto clean;
-	if (!read_exact(fp, buffer, sizeof(buffer), &pos, cd_offset))
+	if (!read_exact(fp, buffer, sizeof(buffer), &pos, cd_offset, error))
 		goto clean;
 	if (memcmp((char *)buffer, "APK Sig Block 42", sizeof(buffer)))
 		goto clean;
@@ -249,8 +328,9 @@ static enum ksu_manager_type check_v2_signature(char *path)
 	if (size_of_block < 0x18 || size_of_block > INT_MAX - 0x8 || size_of_block > (u64)cd_offset - 0x8)
 		goto clean;
 
-	pos = (loff_t)cd_offset - (loff_t)size_of_block - 0x8;
-	if (!read_exact(fp, &size_of_block_at_head, sizeof(size_of_block_at_head), &pos, pairs_end))
+	signing_block_start = (loff_t)cd_offset - (loff_t)size_of_block - 0x8;
+	pos = signing_block_start;
+	if (!read_exact(fp, &size_of_block_at_head, sizeof(size_of_block_at_head), &pos, pairs_end, error))
 		goto clean;
 	if (size_of_block_at_head != size_of_block)
 		goto clean;
@@ -263,18 +343,18 @@ static enum ksu_manager_type check_v2_signature(char *path)
 		u64 size_of_pair;
 		loff_t pair_end;
 
-		if (!read_exact(fp, &size_of_pair, sizeof(size_of_pair), &pos, pairs_end))
+		if (!read_exact(fp, &size_of_pair, sizeof(size_of_pair), &pos, pairs_end, error))
 			goto invalid;
 		if (size_of_pair < sizeof(id) || size_of_pair > INT_MAX || size_of_pair > (u64)(pairs_end - pos))
 			goto invalid;
 
 		pair_end = pos + (loff_t)size_of_pair;
-		if (!read_exact(fp, &id, sizeof(id), &pos, pair_end))
+		if (!read_exact(fp, &id, sizeof(id), &pos, pair_end, error))
 			goto invalid;
 
 		if (id == 0x7109871au) {
 			v2_signing_blocks++;
-			manager_type = check_block(fp, &pos, pair_end);
+			v2_signing_valid = check_block(fp, &pos, pair_end, &matched_index, error);
 		} else if (id != 0x42726577u) { // APK verity padding
 			// https://cs.android.com/android/platform/superproject/+/android-latest-release:tools/apksig/src/main/java/com/android/apksig/internal/apk/ApkSigningBlockUtils.java;l=102;drc=ebe4dfd4fd6550c949a6c7c2427484bf5e96500b
 #ifdef CONFIG_KSU_DEBUG
@@ -289,17 +369,27 @@ static enum ksu_manager_type check_v2_signature(char *path)
 #ifdef CONFIG_KSU_DEBUG
 		pr_err("Unexpected v2 signature count: %d\n", v2_signing_blocks);
 #endif
-		manager_type = KSU_MANAGER_UNKNOWN;
+		v2_signing_valid = false;
+	}
+
+	if (v2_signing_valid && has_v1_signature_file(fp, signing_block_start, error)) {
+		pr_err("Unexpected v1 signature scheme found!\n");
+		goto invalid;
 	}
 
 	goto clean;
 
 invalid:
-	manager_type = KSU_MANAGER_UNKNOWN;
+	v2_signing_valid = false;
 clean:
 	filp_close(fp, 0);
+	if (*error)
+		v2_signing_valid = false;
 
-	return manager_type;
+	if (v2_signing_valid && signature_index)
+		*signature_index = matched_index;
+
+	return v2_signing_valid;
 }
 
 #ifdef CONFIG_KSU_DEBUG
@@ -351,11 +441,26 @@ int get_pkg_from_apk_dir_path(char *pkg, const char *path)
 	return 0;
 }
 
-static enum ksu_manager_type detected_manager = KSU_MANAGER_UNKNOWN;
-
-enum ksu_manager_type ksu_detect_manager_apk(char *path)
+enum ksu_manager_type ksu_manager_type_from_signature_index(u8 signature_index)
 {
-	return check_v2_signature(path);
+	switch (signature_index) {
+	case KSU_SIGNATURE_INDEX_BAKASU:
+		return KSU_MANAGER_BKSU;
+	case KSU_SIGNATURE_INDEX_OFFICIAL:
+		return KSU_MANAGER_OFFICIAL;
+	case KSU_SIGNATURE_INDEX_KSUN:
+		return KSU_MANAGER_KSUN;
+	default:
+		return KSU_MANAGER_UNKNOWN;
+	}
+}
+
+int is_manager_apk(char *path, u8 *signature_index)
+{
+	int error = 0;
+	bool valid = check_v2_signature(path, signature_index, &error);
+
+	return error ? error : (valid ? 1 : 0);
 }
 
 #include "../include/ksu.h"
@@ -381,38 +486,6 @@ enum ksu_manager_type ksu_detect_manager_apk(char *path)
 #ifndef KSU_BKSU_VERSION_FULL
 #define KSU_BKSU_VERSION_FULL KSU_VERSION_FULL
 #endif
-#ifndef KSU_KAZESU_VERSION
-#define KSU_KAZESU_VERSION KSU_VERSION
-#endif
-#ifndef KSU_KAZESU_TAG
-#define KSU_KAZESU_TAG KSU_VERSION_TAG
-#endif
-#ifndef KSU_KAZESU_VERSION_FULL
-#define KSU_KAZESU_VERSION_FULL KSU_VERSION_FULL
-#endif
-#ifndef KSU_FINASU_VERSION
-#define KSU_FINASU_VERSION KSU_VERSION
-#endif
-#ifndef KSU_FINASU_TAG
-#define KSU_FINASU_TAG KSU_VERSION_TAG
-#endif
-#ifndef KSU_FINASU_VERSION_FULL
-#define KSU_FINASU_VERSION_FULL KSU_VERSION_FULL
-#endif
-#ifndef KSU_SUKISU_VERSION
-#define KSU_SUKISU_VERSION KSU_VERSION
-#endif
-#ifndef KSU_SUKISU_TAG
-#define KSU_SUKISU_TAG KSU_VERSION_TAG
-#endif
-#ifndef KSU_SUKISU_VERSION_FULL
-#define KSU_SUKISU_VERSION_FULL KSU_VERSION_FULL
-#endif
-
-void ksu_set_manager_type(enum ksu_manager_type type)
-{
-	WRITE_ONCE(detected_manager, type);
-}
 
 enum ksu_manager_type ksu_get_manager_type(void)
 {
@@ -421,7 +494,7 @@ enum ksu_manager_type ksu_get_manager_type(void)
 	if (type >= 0)
 		return (enum ksu_manager_type)type;
 
-	return READ_ONCE(detected_manager);
+	return KSU_MANAGER_OFFICIAL;
 }
 
 u32 ksu_get_manager_version(void)
@@ -431,13 +504,8 @@ u32 ksu_get_manager_version(void)
 		return KSU_KSUN_VERSION;
 	case KSU_MANAGER_BKSU:
 		return KSU_BKSU_VERSION;
-	case KSU_MANAGER_KAZESU:
-		return KSU_KAZESU_VERSION;
-	case KSU_MANAGER_FINASU:
-		return KSU_FINASU_VERSION;
-	case KSU_MANAGER_SUKISU:
-		return KSU_SUKISU_VERSION;
-	case KSU_MANAGER_XXSU:
+	case KSU_MANAGER_OFFICIAL:
+	case KSU_MANAGER_UNKNOWN:
 	default:
 		return KERNEL_SU_VERSION;
 	}
@@ -450,13 +518,8 @@ const char *ksu_get_manager_version_tag(void)
 		return KSU_KSUN_TAG;
 	case KSU_MANAGER_BKSU:
 		return KSU_BKSU_TAG;
-	case KSU_MANAGER_KAZESU:
-		return KSU_KAZESU_TAG;
-	case KSU_MANAGER_FINASU:
-		return KSU_FINASU_TAG;
-	case KSU_MANAGER_SUKISU:
-		return KSU_SUKISU_TAG;
-	case KSU_MANAGER_XXSU:
+	case KSU_MANAGER_OFFICIAL:
+	case KSU_MANAGER_UNKNOWN:
 	default:
 		return KERNEL_SU_VERSION_TAG;
 	}
@@ -469,25 +532,9 @@ const char *ksu_get_manager_version_full(void)
 		return KSU_KSUN_VERSION_FULL;
 	case KSU_MANAGER_BKSU:
 		return KSU_BKSU_VERSION_FULL;
-	case KSU_MANAGER_KAZESU:
-		return KSU_KAZESU_VERSION_FULL;
-	case KSU_MANAGER_FINASU:
-		return KSU_FINASU_VERSION_FULL;
-	case KSU_MANAGER_SUKISU:
-		return KSU_SUKISU_VERSION_FULL;
-	case KSU_MANAGER_XXSU:
+	case KSU_MANAGER_OFFICIAL:
+	case KSU_MANAGER_UNKNOWN:
 	default:
 		return KSU_VERSION_FULL;
 	}
-}
-
-bool is_manager_apk(char *path)
-{
-	enum ksu_manager_type type = ksu_detect_manager_apk(path);
-
-	if (type == KSU_MANAGER_UNKNOWN)
-		return false;
-
-	ksu_set_manager_type(type);
-	return true;
 }

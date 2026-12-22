@@ -49,6 +49,8 @@
 #include "policy/app_profile.h"
 #include "policy/allowlist.h"
 #include "policy/feature.h"
+#include "policy/uid_policy.h"
+#include "feature/dynamic_manager.h"
 #include "manager/apk_sign.h"
 #include "manager/manager_identity.h"
 #include "manager/throne_tracker.h"
@@ -107,6 +109,9 @@
 #endif
 
 // unity build
+#include "policy/uid_policy.c"
+#include "manager/manager.c"
+#include "feature/dynamic_manager.c"
 #include "policy/allowlist.c"
 #include "policy/app_profile.c"
 #include "policy/feature.c"
@@ -335,7 +340,7 @@ static int __init kernelsu_lkm_init(void)
 	setup_ksu_cred();
 	escape_to_root_forced();
 
-	track_throne(false);
+	track_throne(0);
 	on_post_fs_data();
 	on_boot_completed();
 
