@@ -49,7 +49,7 @@ int cpuhp_platform_cpuon(int cluster, int cpu, int isalone, int action);
 int cpuhp_platform_cpuoff(int cluster, int cpu, int isalone, int action);
 int cpuhp_platform_init(void);
 
-void ppm_notifier(void);
+int ppm_notifier(void);
 
 /* Both APIs are from MTK's CCF */
 extern void armpll_control(int id, int on);

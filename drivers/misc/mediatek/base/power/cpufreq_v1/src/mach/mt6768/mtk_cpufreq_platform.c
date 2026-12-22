@@ -547,10 +547,18 @@ int mt_cpufreq_turbo_config(enum mt_cpu_dvfs_id id,
 
 int mt_cpufreq_regulator_map(struct platform_device *pdev)
 {
-	regulator_proc11 = regulator_get(&pdev->dev, "vproc11");
-	regulator_proc12 = regulator_get(&pdev->dev, "vproc12");
-	regulator_sram11 = regulator_get(&pdev->dev, "vsram_proc11");
-	regulator_sram12 = regulator_get(&pdev->dev, "vsram_proc12");
+	regulator_proc11 = devm_regulator_get(&pdev->dev, "vproc11");
+	if (IS_ERR(regulator_proc11))
+		return PTR_ERR(regulator_proc11);
+	regulator_proc12 = devm_regulator_get(&pdev->dev, "vproc12");
+	if (IS_ERR(regulator_proc12))
+		return PTR_ERR(regulator_proc12);
+	regulator_sram11 = devm_regulator_get(&pdev->dev, "vsram_proc11");
+	if (IS_ERR(regulator_sram11))
+		return PTR_ERR(regulator_sram11);
+	regulator_sram12 = devm_regulator_get(&pdev->dev, "vsram_proc12");
+	if (IS_ERR(regulator_sram12))
+		return PTR_ERR(regulator_sram12);
 
 	return 0;
 }

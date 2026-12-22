@@ -142,8 +142,9 @@ static void ppm_limit_callback(struct ppm_client_req req)
 }
 
 
-void ppm_notifier(void)
+int ppm_notifier(void)
 {
+	int ret;
 	unsigned int cpu;
 	struct device_node *dn = 0;
 	const char *smp_method = 0;
@@ -156,9 +157,11 @@ void ppm_notifier(void)
 		if (smp_method != NULL) {
 			if (!strcmp("disabled", smp_method)) {
 				pr_info("[ENTER Hotplug DEBUG MODE!!!]\n");
-				return;
+				of_node_put(dn);
+				return 0;
 			}
 		}
+		of_node_put(dn);
 	}
 
 	/* create a kthread to serve the requests from PPM */
@@ -166,13 +169,31 @@ void ppm_notifier(void)
 	if (IS_ERR(ppm_kthread)) {
 		pr_notice("error creating ppm kthread (%ld)\n",
 		       PTR_ERR(ppm_kthread));
-		return;
+		ret = PTR_ERR(ppm_kthread);
+		ppm_kthread = NULL;
+		return ret;
 	}
 
-	/* register PPM callback */
-	mt_ppm_register_client(PPM_CLIENT_HOTPLUG, &ppm_limit_callback);
-
+#ifdef CONFIG_PM_SLEEP
 	hps_ws = wakeup_source_register(NULL, "hps");
-	if (!hps_ws)
-		pr_debug("hps wakelock register fail!\n");
+	if (!hps_ws) {
+		ret = -ENOMEM;
+		goto stop_thread;
+	}
+#endif
+	/* Publish only when all callback resources are ready. */
+	ret = mt_ppm_register_client(PPM_CLIENT_HOTPLUG, &ppm_limit_callback);
+	if (ret) {
+#ifdef CONFIG_PM_SLEEP
+		wakeup_source_unregister(hps_ws);
+		hps_ws = NULL;
+#endif
+		goto stop_thread;
+	}
+	return 0;
+
+stop_thread:
+	kthread_stop(ppm_kthread);
+	ppm_kthread = NULL;
+	return ret;
 }

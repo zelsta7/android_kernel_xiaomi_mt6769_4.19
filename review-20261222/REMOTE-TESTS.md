@@ -1,9 +1,9 @@
 # Publishable tests and dependencies — no full build yet
 
-This source/test snapshot is **not final-source reconciled or fully linked**.
-Parent KSU/scheduler handoff remains pending (platform progress reported at
-`79b391c50`; not applied/polled here). User authorizes parent publication of the
-verified FPSGO branch; parent alone preserves/commits/merges/pushes. Publication
+The working source is reconciled against parent baseline `ceea5e002`, with merge
+review/commit still owned by parent on exact branch `eternal-optimised-fpsgo`.
+It is **not fully linked**; a separate Next API5 KSU follow-up remains pending.
+See `MERGED-ACCEPTANCE.md`. Parent alone preserves/commits/merges/pushes. Publication
 does not authorize a full build, package or device action. Preserve both original
 FPSGO commits and merge final baseline; never rewrite the old divergent remote.
 

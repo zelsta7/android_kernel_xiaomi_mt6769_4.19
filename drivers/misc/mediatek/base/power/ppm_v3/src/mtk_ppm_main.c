@@ -85,45 +85,65 @@ struct ppm_data ppm_main_info = {
 	.policy_list = LIST_HEAD_INIT(ppm_main_info.policy_list),
 };
 
-void ppm_init_qos_request(void)
+/* Caller holds ppm_main_info.lock, including registration and teardown. */
+void ppm_remove_qos_request(void)
 {
-	struct cpufreq_policy *ppm_cpufreq_policy;
-	int i = 0, num = 0, cpu;
+	int i;
 
-	for (; i < ppm_main_info.cluster_num; i++) {
-		ppm_main_info.cluster_info[i].max_freq_req =
-			kzalloc(sizeof(*ppm_main_info.cluster_info[i].max_freq_req), GFP_KERNEL);
-		if (!ppm_main_info.cluster_info[i].max_freq_req) {
-			pr_info("ppm init qos requset fail\n");
-			return;
-		}
-		ppm_main_info.cluster_info[i].min_freq_req =
-			kzalloc(sizeof(*ppm_main_info.cluster_info[i].min_freq_req), GFP_KERNEL);
-		if (!ppm_main_info.cluster_info[i].min_freq_req) {
-			pr_info("ppm init qos request fail\n");
-			kfree(ppm_main_info.cluster_info[i].max_freq_req);
-			return;
-		}
+	for (i = ppm_main_info.cluster_num - 1; i >= 0; i--) {
+		struct ppm_cluster_info *c = &ppm_main_info.cluster_info[i];
+
+		if (c->min_freq_req && freq_qos_request_active(c->min_freq_req))
+			freq_qos_remove_request(c->min_freq_req);
+		if (c->max_freq_req && freq_qos_request_active(c->max_freq_req))
+			freq_qos_remove_request(c->max_freq_req);
+		kfree(c->min_freq_req);
+		kfree(c->max_freq_req);
+		c->min_freq_req = NULL;
+		c->max_freq_req = NULL;
+		if (c->qos_policy)
+			cpufreq_cpu_put(c->qos_policy);
+		c->qos_policy = NULL;
 	}
-	for_each_possible_cpu(cpu) {
-		if (num >= ppm_main_info.cluster_num)
-			break;
-		ppm_cpufreq_policy = cpufreq_cpu_get(cpu);
-		if (!ppm_cpufreq_policy)
-			continue;
-		freq_qos_add_request(&ppm_cpufreq_policy->constraints,
-				ppm_main_info.cluster_info[num].max_freq_req,
-				FREQ_QOS_MAX, FREQ_QOS_MAX_DEFAULT_VALUE);
-		freq_qos_add_request(&ppm_cpufreq_policy->constraints,
-				ppm_main_info.cluster_info[num].min_freq_req,
-				FREQ_QOS_MIN, 0);
-		if (ppm_main_info.cluster_info + num)
-			cpu = cpu + ppm_main_info.cluster_info[num].core_num;
-		pr_info("ppm init qos request cluster %d, cpu = %d\n", num, cpu);
-		cpufreq_cpu_put(ppm_cpufreq_policy);
-		cpu--;
-		num++;
+}
+
+int ppm_init_qos_request(void)
+{
+	int i, ret;
+
+	if (!ppm_main_info.cluster_info || !ppm_main_info.cluster_num)
+		return -EPROBE_DEFER;
+	/* Successful duplicate registration must not replace live requests. */
+	if (ppm_main_info.cluster_info[0].qos_policy)
+		return 0;
+
+	for (i = 0; i < ppm_main_info.cluster_num; i++) {
+		struct ppm_cluster_info *c = &ppm_main_info.cluster_info[i];
+
+		c->qos_policy = cpufreq_cpu_get(c->cpu_id);
+		if (!c->qos_policy) {
+			ret = -EPROBE_DEFER;
+			goto fail;
+		}
+		c->max_freq_req = kzalloc(sizeof(*c->max_freq_req), GFP_KERNEL);
+		c->min_freq_req = kzalloc(sizeof(*c->min_freq_req), GFP_KERNEL);
+		if (!c->max_freq_req || !c->min_freq_req) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+		ret = freq_qos_add_request(&c->qos_policy->constraints,
+			c->max_freq_req, FREQ_QOS_MAX, FREQ_QOS_MAX_DEFAULT_VALUE);
+		if (ret < 0)
+			goto fail;
+		ret = freq_qos_add_request(&c->qos_policy->constraints,
+			c->min_freq_req, FREQ_QOS_MIN, 0);
+		if (ret < 0)
+			goto fail;
 	}
+	return 0;
+fail:
+	ppm_remove_qos_request();
+	return ret;
 }
 
 int ppm_main_freq_to_idx(unsigned int cluster_id,
@@ -1076,7 +1096,7 @@ static int ppm_main_pdrv_remove(struct platform_device *pdev)
 static int __init ppm_main_init(void)
 {
 	int ret = 0;
-	struct device_node *cn, *map, *c, *d;
+	struct device_node *cn = NULL, *map = NULL, *c = NULL, *d = NULL;
 	int max, min;
 	char name[10];
 	int i = 0;
@@ -1159,6 +1179,8 @@ static int __init ppm_main_init(void)
 
 		of_node_put(d);
 		of_node_put(c);
+		d = NULL;
+		c = NULL;
 
 		ppm_main_info.cluster_info[i].doe_max = max;
 		ppm_main_info.cluster_info[i].doe_min = min;
@@ -1184,6 +1206,7 @@ static int __init ppm_main_init(void)
 	/* DoE */
 
 	ppm_info("ppm driver init done!\n");
+	ppm_main_info.is_initialized = true;
 
 	return ret;
 
@@ -1208,20 +1231,20 @@ NO_DOE:
 
 	ppm_main_info.is_doe_enabled = 0;
 	ppm_info("ppm driver init done (no DoE)!\n");
+	ppm_main_info.is_initialized = true;
 
-	return ret;
+	return 0;
 }
 
 static void __exit ppm_main_exit(void)
 {
-	int i = 0;
-
 	FUNC_ENTER(FUNC_LV_MODULE);
 
-	for (; i < ppm_main_info.cluster_num; i++) {
-		kfree(ppm_main_info.cluster_info[i].max_freq_req);
-		kfree(ppm_main_info.cluster_info[i].min_freq_req);
-	}
+	ppm_lock(&ppm_main_info.lock);
+	ppm_main_info.is_initialized = false;
+	ppm_main_info.is_enabled = false;
+	ppm_remove_qos_request();
+	ppm_unlock(&ppm_main_info.lock);
 	platform_driver_unregister(&ppm_main_info.ppm_pdrv);
 	platform_device_unregister(&ppm_main_info.ppm_pdev);
 

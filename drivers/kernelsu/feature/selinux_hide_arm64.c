@@ -19,8 +19,6 @@ static void ksu_init_hook_sel_handle_status_ops_open(void);
 
 static void ksu_decide_inode_setxattr(bool sh_hooked);
 static void ksu_decide_setprocattr(bool sh_hooked);
-static bool ksu_selinux_hide_enabled __read_mostly;
-static struct page *ksu_fake_status_page __read_mostly;
 
 #if defined(CONFIG_ARM64) && defined(CONFIG_KALLSYMS)
 

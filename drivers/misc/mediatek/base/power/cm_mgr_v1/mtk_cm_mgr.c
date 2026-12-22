@@ -909,9 +909,11 @@ PROC_FOPS_RO(dbg_cm_mgr_status);
 
 void __weak dbg_cm_mgr_platform_show(struct seq_file *m) {}
 
-void __weak dbg_cm_mgr_platform_write(int len, const char *cmd, u32 val_1,
+int __weak dbg_cm_mgr_platform_write(int len, const char *cmd, u32 val_1,
 	u32 val_2)
-{}
+{
+	return -EINVAL;
+}
 
 #ifdef USE_CPU_TO_DRAM_MAP_NEW
 void cm_mgr_cpu_map_update_table(void)
@@ -1285,28 +1287,68 @@ out_fw:
 		release_firmware(fw);
 }
 
+static int cm_mgr_parse_command(char *buf, char **cmd, u32 *val_1, u32 *val_2)
+{
+	char *token;
+	int value, n = 0;
+
+	*cmd = NULL;
+	while ((token = strsep(&buf, " \t\r\n^")) != NULL) {
+		if (!*token)
+			continue;
+		if (!n) {
+			if (strlen(token) >= 64)
+				return -EINVAL;
+			*cmd = token;
+		} else {
+			if (n > 2 || kstrtoint(token, 10, &value))
+				return -EINVAL;
+			if (n == 1)
+				*val_1 = value;
+			else
+				*val_2 = value;
+		}
+		n++;
+	}
+	if (!n)
+		return -EINVAL;
+#ifdef USE_CM_USER_MODE
+	/* User-mode firmware owns its command arity; retain both numeric slots. */
+	if (cm_user_mode && strcmp(*cmd, "cm_user_mode") && n >= 2)
+		return n;
+#endif
+	if (!strcmp(*cmd, "update") || !strcmp(*cmd, "0") ||
+	    !strcmp(*cmd, "1"))
+		return n == 1 ? n : -EINVAL;
+	if (!strcmp(*cmd, "cpu_power_ratio_up") ||
+	    !strcmp(*cmd, "cpu_power_ratio_down") ||
+	    !strcmp(*cmd, "vcore_power_ratio_up") ||
+	    !strcmp(*cmd, "vcore_power_ratio_down") ||
+	    !strcmp(*cmd, "debounce_times_up_adb") ||
+	    !strcmp(*cmd, "debounce_times_down_adb") ||
+	    !strcmp(*cmd, "cpu_power_ratio_up_x")) {
+		if (n != 3 || *val_1 >= CM_MGR_EMI_OPP)
+			return -EINVAL;
+	} else if (n != 2) {
+		return -EINVAL;
+	}
+	return n;
+}
+
 static ssize_t dbg_cm_mgr_do_write(char *buf, size_t count)
 {
 	int ret;
-	int i;
-	char cmd[64];
+	char *cmd;
 	u32 val_1 = 0;
 	u32 val_2 = 0;
 
-	if (count >= PAGE_SIZE)
+	if (!count || count >= PAGE_SIZE || memchr(buf, '\0', count))
 		return -EINVAL;
 
 	buf[count] = '\0';
-	for (i = 0; i < count; i++) {
-		if (buf[i] == '^')
-			buf[i] = ' ';
-	}
-
-	ret = sscanf(buf, "%63s %d %d", cmd, &val_1, &val_2);
-	if (ret < 1) {
-		ret = -EPERM;
+	ret = cm_mgr_parse_command(buf, &cmd, &val_1, &val_2);
+	if (ret < 0)
 		goto out;
-	}
 
 #ifdef USE_CM_USER_MODE
 	if (!strcmp(cmd, "cm_user_mode")) {
@@ -1595,7 +1637,7 @@ static ssize_t dbg_cm_mgr_do_write(char *buf, size_t count)
 		cm_mgr_dram_step_opp = val_1;
 #endif /* USE_STEP_PERF_OPP */
 	} else {
-		dbg_cm_mgr_platform_write(ret, cmd, val_1, val_2);
+		ret = dbg_cm_mgr_platform_write(ret, cmd, val_1, val_2);
 	}
 
 out:

@@ -32,11 +32,14 @@ Those raw local reports are not dependencies of the shipped host-test suite.
 The small published fragment/config suffice to review the config delta; final
 resolution requires normal make/host tools and pinned compiler, not these logs.
 
-**Pending source gate:** isolated HEAD61301e0c449d is not parent final source.
-Parent progress reported79b391c50 after platform tests; KSU/scheduler final
-handoff still pending, not polled/applied. Parent alone preserves, creates the
-new FPSGO branch, scopes the source commit and merges final baseline. Repeat
-two-pass resolution/parity on the final merged source and verify KSU111-file
-manifest before any full build. Publication is authorized to parent, not a
-claim of full-build or activation readiness. No full build/package/device here.
+**Merged-source recheck:** after parent started merging `ceea5e002` on the renamed
+`eternal-optimised-fpsgo`, two new real olddefconfig passes again produced the
+same published SHA256, with exactly the same two additions and all4414 baseline
+symbols unchanged. All original Kconfig inputs are byte-identical; the existing
+backlight warning persists. Disk-backed evidence is in
+`/home/adrish/eternal-final-config-review-20261222/fpsgo-merged-acceptance/config/`.
+KSU111-file mapping matches pinned448a87405 and the merge baseline byte-for-byte.
+Parent merge review/commit and the separate Next API5 KSU follow-up remain
+pending. Recheck after that follow-up; no full-build or activation readiness is
+claimed. No full build/package/device here.
 Later FPSGO output is boot-ksu only, SUSFS off; serial -j2 only after gates.

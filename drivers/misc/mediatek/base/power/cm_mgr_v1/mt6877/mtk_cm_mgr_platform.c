@@ -1230,12 +1230,16 @@ void dbg_cm_mgr_platform_show(struct seq_file *m)
 	seq_puts(m, "\n");
 }
 
-void dbg_cm_mgr_platform_write(int len, const char *cmd, u32 val_1, u32 val_2)
+int dbg_cm_mgr_platform_write(int len, const char *cmd, u32 val_1, u32 val_2)
 {
 	unsigned int i;
 
+	if (strcmp(cmd, "x_ratio_enable") &&
+	    strcmp(cmd, "cm_mgr_camera_enable") &&
+	    strcmp(cmd, "cpu_power_ratio_up_x"))
+		return -EINVAL;
 	if (cm_mgr_idx == CM_MGR_LP4)
-		return;
+		return 0;
 
 	if (!strcmp(cmd, "x_ratio_enable")) {
 		x_ratio_enable = val_1;
@@ -1252,7 +1256,7 @@ void dbg_cm_mgr_platform_write(int len, const char *cmd, u32 val_1, u32 val_2)
 		}
 	} else if (!strcmp(cmd, "cm_mgr_camera_enable") && x_ratio_enable) {
 		if (cm_mgr_camera_enable == val_1)
-			return;
+			return 0;
 		if (val_1) {
 			for (i = 0; i <  CM_MGR_EMI_OPP; i++) {
 				if (cpu_power_ratio_up_x[i] ==
@@ -1286,6 +1290,8 @@ void dbg_cm_mgr_platform_write(int len, const char *cmd, u32 val_1, u32 val_2)
 		}
 		cm_mgr_camera_enable = val_1;
 	} else if (!strcmp(cmd, "cpu_power_ratio_up_x")) {
+		if (len != 3 || val_1 >= CM_MGR_EMI_OPP)
+			return -EINVAL;
 		if (len == 3 && val_1 < CM_MGR_EMI_OPP && x_ratio_enable) {
 			cpu_power_ratio_up_x[val_1] = val_2;
 			if (!val_2)
@@ -1295,6 +1301,9 @@ void dbg_cm_mgr_platform_write(int len, const char *cmd, u32 val_1, u32 val_2)
 				val_1 << 16 | val_2);
 #endif /* CONFIG_MTK_TINYSYS_SSPM_SUPPORT */
 		}
+	} else if (strcmp(cmd, "cm_mgr_camera_enable")) {
+		return -EINVAL;
 	}
+	return 0;
 }
 

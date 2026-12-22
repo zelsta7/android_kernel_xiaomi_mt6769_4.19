@@ -47,7 +47,9 @@
 - this is faster, we filter uid
 - we dont watch a full folder for shit
 - throne_tracker's first run is synchronous by default due to FDE/FBEv1
-- kthreaded on successive runs
+- kthreaded on successive boot requests; the pre-rename package-list scan is
+  synchronous and reads packages.list.tmp. Incomplete scans never publish or
+  prune; complete empty scans still revoke removed managers.
 #### security_file_permission LSM
 - we use this to avoid hooking sys_read for manual hooks
 - after all we just need file pointer
@@ -59,10 +61,11 @@
 - no kallsyms reliance, we hunt file operations instead, we try to keep this if possible.
 
 ### safe mode
-- the implementation accepts 3x VOLUME_UP or 3x VOLUME_DOWN to trigger safemode
+- three VOLUME_DOWN presses request safe mode; three VOLUME_UP presses request
+  fastbootd rescue before boot completion (requires compatible ksud)
 - we have a dedicated input handler for this
 - this will be disabled once ksud runs on_post_fs_data / ksu_is_safe_mode
-- if theres no ksud to call it, it will disable itself 30s after init.rc load
+- if no ksud calls it, the watchdog attempts shutdown after 60s
 - this should be enough allowance time from init.rc to post-fs-data
 
 ### kthreads

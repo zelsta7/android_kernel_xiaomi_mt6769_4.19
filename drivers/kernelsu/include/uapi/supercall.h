@@ -1,16 +1,32 @@
 #ifndef __KSU_UAPI_SUPERCALL_H
 #define __KSU_UAPI_SUPERCALL_H
 
+#include <linux/ioctl.h>
+#include <linux/types.h>
+
+#include "app_profile.h"
+#include "feature.h"
+#include "selinux.h"
+
+#define KSU_FULL_VERSION_STRING 255
+
 // 2: allowlist v4 root profile flags
 // 3: scoped su-session driver fd
 // 4: add KSU_GET_INFO_FLAG_BUNDLED
 // 5: add EVENT_SERVICES with a start/skip result
 // 6: add KSU_IOCTL_LOOKUP_SYMBOLS and KSU_GET_INFO_FLAG_PREINIT; modules.rc and preinit may live under /metadata/vold/ksu
-#define KERNEL_SU_UAPI_VERSION 6
+// 7: UID policy snapshots and change notifications, fastbootd rescue check
+#define KERNEL_SU_UAPI_VERSION 7
 
 /* Magic numbers for reboot hook to install fd */
 #define KSU_INSTALL_MAGIC1 0xDEADBEEF
 #define KSU_INSTALL_MAGIC2 0xCAFEBABE
+
+/* KernelSU-Next toolkit supercall magics */
+#define CHANGE_MANAGER_UID 10006
+#define GET_SULOG_DUMP_V2 10010
+#define CHANGE_KSUVER 10011
+#define CHANGE_SPOOF_UNAME 10012
 
 struct ksu_become_daemon_cmd {
 	__u8 token[65]; /* Input: daemon token (null-terminated) */
@@ -27,6 +43,7 @@ struct ksu_become_daemon_cmd {
 #define KSU_GET_INFO_FLAG_PR_BUILD	(1U << 3)
 #define KSU_GET_INFO_FLAG_BUNDLED	(1U << 4)
 #define KSU_GET_INFO_FLAG_PREINIT	(1U << 5)
+/* Downstream hook info bits kept for existing UI compatibility */
 #define KSU_GET_INFO_FLAG_HOOK_TRACEPOINT	(1U << 6)
 #define KSU_GET_INFO_FLAG_HOOK_SUSFS_INLINE	(1U << 7)
 #define KSU_GET_INFO_FLAG_HOOK_READY		(1U << 8)
@@ -71,6 +88,10 @@ struct ksu_sepolicy_cmd_hdr {
 
 struct ksu_check_safemode_cmd {
 	__u8 in_safe_mode; /* Output: true if in safe mode, false otherwise */
+};
+
+struct ksu_check_fastbootd_cmd {
+	__u8 requested; /* Output: true if fastbootd rescue was requested */
 };
 
 /* deprecated */
@@ -134,40 +155,6 @@ struct ksu_manage_mark_cmd {
 	__u32 result; /* Output: for get operation - mark status or reg_count */
 };
 
-struct ksu_get_hook_mode_cmd {
-	char mode[16];
-};
-
-struct ksu_get_version_tag_cmd {
-	char tag[32];
-};
-
-#define KSU_FULL_VERSION_STRING 255
-
-struct ksu_get_full_version_cmd {
-	char version_full[KSU_FULL_VERSION_STRING];
-};
-
-/* FinaSU uses a 64-byte command 29 variant */
-struct ksu_get_full_version_cmd_legacy {
-	char version_full[64];
-};
-
-struct ksu_manager_entry {
-	__u32 uid;
-	__u8 signature_index;
-} __attribute__((packed));
-
-struct ksu_get_managers_cmd {
-	__u16 count; /* Input / Output: number of managers in array */
-	__u16 total_count; /* Output: total number of managers in requested list */
-	struct ksu_manager_entry managers[]; /* Output: array of active managers */
-} __attribute__((packed));
-
-struct ksu_hook_type_cmd {
-	char hook_type[32];
-};
-
 #define KSU_MARK_GET 1
 #define KSU_MARK_MARK 2
 #define KSU_MARK_UNMARK 3
@@ -177,6 +164,14 @@ struct ksu_nuke_ext4_sysfs_cmd {
 	__aligned_u64 arg; /* Input: mnt pointer */
 };
 
+struct ksu_manage_try_umount_cmd {
+	__aligned_u64 arg; /* char ptr, this is the mountpoint */
+	__u32 flags; /* this is the flag we use for it */
+	/* downstream: 107,200 = getsize old/new; 108,201 = getlist old/new */
+	__u8 mode; /* denotes what to do with it 0:wipe_list 1:add_to_list 2:delete_entry */
+};
+
+/* Legacy name kept for the older KernelSU-manip ABI (same layout) */
 struct ksu_add_try_umount_cmd {
 	__aligned_u64 arg; /* char ptr, this is the mountpoint */
 	__u32 flags; /* this is the flag we use for it */
@@ -185,6 +180,64 @@ struct ksu_add_try_umount_cmd {
 
 struct ksu_get_sulog_fd_cmd {
 	__u32 flags; /* Input: reserved for future use, must be 0 */
+};
+
+#define KSU_UMOUNT_WIPE 0 /* ignore everything and wipe list */
+#define KSU_UMOUNT_ADD 1 /* add entry (path + flags) */
+#define KSU_UMOUNT_DEL 2 /* delete entry, strcmp */
+
+/*
+ * Size queries return the calling task's size_t width (also for compat).
+ * GETLIST modes lack capacity/generation and return EOPNOTSUPP without copying.
+ * They must not be used as a bounded snapshot API. Wipe/add/delete are unchanged.
+ */
+#define KSU_UMOUNT_GETSIZE_LEGACY 107 /* get list size (legacy) */
+#define KSU_UMOUNT_GETLIST_LEGACY 108 /* get list (legacy) */
+#define KSU_UMOUNT_GETSIZE_NEW 200 /* get list size (new, with flags) */
+#define KSU_UMOUNT_GETLIST_NEW 201 /* get list (new, with flags) */
+
+/* KernelSU-Next toolkit aliases */
+#define KSU_UMOUNT_GETSIZE 107
+#define KSU_UMOUNT_GETLIST 108
+
+/* UID grants do not include checks that depend on a particular process. */
+struct ksu_uid_policy {
+	__u32 uid;
+	__u8 allow_su; /* Effective UID grant */
+	__u8 umount_modules; /* Effective module unmount policy */
+	__u16 reserved;
+};
+
+/*
+ * Returns all recorded UIDs except the default profile at UID 9999.
+ * Entries and metadata describe one generation. Entry order is not defined.
+ * Generations belong to the current kernel module instance, not persistent storage.
+ * On ENOSPC, count and metadata are returned without copying any entries.
+ */
+struct ksu_get_uid_policy_snapshot_cmd {
+	__aligned_u64 entries; /* Input: pointer to ksu_uid_policy array */
+	__aligned_u64 generation; /* Output: snapshot generation */
+	__u32 capacity; /* Input: array capacity in entries */
+	__u32 count; /* Output: required entry count */
+	__u32 manager_appid; /* Output: 0xffffffff if no manager */
+	__u8 default_umount_modules; /* Output: default for ordinary unrecorded UIDs */
+	__u8 reserved[3]; /* Input: must be 0; output: 0 */
+};
+
+/*
+ * Returns a CLOEXEC fd. poll reports POLLIN when generation has changed.
+ * read returns one ksu_uid_policy_event and only then advances this fd's
+ * generation. Read the event before fetching a new snapshot. Changes may be
+ * combined. Independent fds have independent cursors; dup shares a cursor.
+ */
+struct ksu_get_uid_policy_event_fd_cmd {
+	__aligned_u64 generation; /* Input: last snapshot generation, or 0 for an initial event */
+	__u32 flags; /* Input: must be 0 */
+	__u32 reserved; /* Input: must be 0 */
+};
+
+struct ksu_uid_policy_event {
+	__aligned_u64 generation;
 };
 
 /*
@@ -200,11 +253,56 @@ struct ksu_lookup_symbols_cmd {
 	__u32 count; /* Input: number of symbols, at most KSU_LOOKUP_SYMBOLS_MAX */
 	__u32 flags; /* Input: reserved for future use, must be 0 */
 };
+
 #define KSU_LOOKUP_SYMBOLS_MAX 1024
 
-#define KSU_UMOUNT_WIPE 0	/* ignore everything and wipe list */
-#define KSU_UMOUNT_ADD 1	/* add entry (path + flags) */
-#define KSU_UMOUNT_DEL 2	/* delete entry, strcmp */
+/* KernelSU-Next version/hook queries */
+struct ksu_get_hook_mode_cmd {
+	char mode[16];
+};
+
+struct ksu_get_version_tag_cmd {
+	char tag[32];
+};
+
+/* BakaSU downstream supercall structs */
+struct ksu_get_full_version_cmd {
+	char version_full[KSU_FULL_VERSION_STRING]; /* Output: full version string */
+};
+
+struct ksu_hook_type_cmd {
+	char hook_type[32]; /* Output: hook type string */
+};
+
+#define DYNAMIC_MANAGER_OP_SET 0
+#define DYNAMIC_MANAGER_OP_GET 1
+#define DYNAMIC_MANAGER_OP_WIPE 2
+#define DYNAMIC_MANAGER_OP_SET_SYNCHRONOUS 3
+
+struct ksu_dynamic_manager_cmd {
+	__u8 operation;
+	unsigned int size;
+	__u8 hash[64];
+};
+
+struct ksu_manager_entry {
+	__u32 uid;
+	__u8 signature_index;
+} __attribute__((packed));
+
+struct ksu_get_managers_cmd {
+	__u16 count; /* Input / Output: number of managers in array */
+	__u16 total_count; /* Output: total number of managers in requested list */
+	struct ksu_manager_entry managers[]; /* Output: array of active managers */
+} __attribute__((packed));
+
+#define KERNEL_PATCH_NOT_FOUND 0
+#define KERNEL_PATCH_ORIGINAL 1
+#define KERNEL_PATCH_KPN 2
+
+struct ksu_get_kernel_patch_implement {
+	__u8 type; /* Output: Current Kernel Patch Implement */
+};
 
 /* IOCTL command definitions */
 #define KSU_IOCTL_GRANT_ROOT			_IOC(_IOC_NONE, 'K', 1, 0)
@@ -230,20 +328,25 @@ struct ksu_lookup_symbols_cmd {
 #define KSU_IOCTL_GET_WRAPPER_FD		_IOC(_IOC_WRITE, 'K', 15, 0)
 #define KSU_IOCTL_MANAGE_MARK			_IOC(_IOC_READ | _IOC_WRITE, 'K', 16, 0)
 #define KSU_IOCTL_NUKE_EXT4_SYSFS		_IOC(_IOC_WRITE, 'K', 17, 0)
+#define KSU_IOCTL_MANAGE_TRY_UMOUNT		_IOC(_IOC_WRITE, 'K', 18, 0)
 #define KSU_IOCTL_ADD_TRY_UMOUNT		_IOC(_IOC_WRITE, 'K', 18, 0)
 #define KSU_IOCTL_SET_INIT_PGRP			_IO('K', 19)
 #define KSU_IOCTL_GET_SULOG_FD			_IOW('K', 20, struct ksu_get_sulog_fd_cmd)
 #define KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT	_IO('K', 21)
 #define KSU_IOCTL_LOOKUP_SYMBOLS		_IOW('K', 22, struct ksu_lookup_symbols_cmd)
+#define KSU_IOCTL_CHECK_FASTBOOTD		_IOC(_IOC_READ, 'K', 23, 0)
+#define KSU_IOCTL_GET_UID_POLICY_SNAPSHOT	_IOWR('K', 24, struct ksu_get_uid_policy_snapshot_cmd)
+#define KSU_IOCTL_GET_UID_POLICY_EVENT_FD	_IOW('K', 25, struct ksu_get_uid_policy_event_fd_cmd)
 
-/*version and hook */
-#define KSU_IOCTL_GET_HOOK_MODE _IOC(_IOC_READ, 'K', 98, 0)
-#define KSU_IOCTL_GET_VERSION_TAG _IOC(_IOC_READ, 'K', 99, 0)
-/* BakaSU/KazeSU/KernelSU-Next downstream ABI */
-#define KSU_IOCTL_GET_FULL_VERSION _IOC(_IOC_READ, 'K', 100, 0)
-#define KSU_IOCTL_HOOK_TYPE _IOC(_IOC_READ, 'K', 101, 0)
-#define KSU_IOCTL_GET_MANAGERS _IOC(_IOC_READ | _IOC_WRITE, 'K', 105, 0)
-/* FinaSU downstream ABI */
-#define KSU_IOCTL_GET_FULL_VERSION_FINASU _IOR('K', 29, struct ksu_get_full_version_cmd_legacy)
+/* KernelSU-Next downstream version/hook ioctls */
+#define KSU_IOCTL_GET_HOOK_MODE			_IOC(_IOC_READ, 'K', 98, 0)
+#define KSU_IOCTL_GET_VERSION_TAG		_IOC(_IOC_READ, 'K', 99, 0)
+
+/* BakaSU downstream ioctls */
+#define KSU_IOCTL_GET_FULL_VERSION		_IOC(_IOC_READ, 'K', 100, 0)
+#define KSU_IOCTL_HOOK_TYPE			_IOC(_IOC_READ, 'K', 101, 0)
+#define KSU_IOCTL_DYNAMIC_MANAGER		_IOC(_IOC_READ | _IOC_WRITE, 'K', 103, 0)
+#define KSU_IOCTL_GET_MANAGERS			_IOC(_IOC_READ | _IOC_WRITE, 'K', 105, 0)
+#define KSU_IOCTL_GET_KERNEL_PATCH_IMPLEMENT	_IOC(_IOC_READ, 'K', 106, 0)
 
 #endif

@@ -742,8 +742,19 @@ PROC_FOPS_RW(cpufreq_freq);
 PROC_FOPS_RW(cpufreq_volt);
 PROC_FOPS_RW(cpufreq_turbo_mode);
 
+static struct proc_dir_entry *cpufreq_proc_dir;
+
+void cpufreq_procfs_exit(void)
+{
+	proc_remove(cpufreq_proc_dir);
+	cpufreq_proc_dir = NULL;
+}
+
 int cpufreq_procfs_init(void)
 {
+#ifndef CONFIG_PROC_FS
+	return 0;
+#else
 	struct proc_dir_entry *dir = NULL;
 	struct proc_dir_entry *cpu_dir = NULL;
 	struct mt_cpu_dvfs *p = id_to_cpu_dvfs(0);
@@ -786,12 +797,15 @@ int cpufreq_procfs_init(void)
 								__func__);
 		return -ENOMEM;
 	}
+	cpufreq_proc_dir = dir;
 
 	for (i = 0; i < ARRAY_SIZE(entries); i++) {
 		if (!proc_create
-		    (entries[i].name, 0664, dir, entries[i].fops))
+		    (entries[i].name, 0664, dir, entries[i].fops)) {
 			tag_pr_notice("%s(), create /proc/cpufreq/%s failed\n",
 				__func__, entries[i].name);
+			goto fail;
+		}
 	}
 
 	for_each_cpu_dvfs(j, p) {
@@ -801,18 +815,24 @@ int cpufreq_procfs_init(void)
 			tag_pr_notice
 				("fail to create /proc/cpufreq/%s @ %s()\n",
 				p->name, __func__);
-			return -ENOMEM;
+			goto fail;
 		}
 
 		for (i = 0; i < ARRAY_SIZE(cpu_entries); i++) {
 			if (!proc_create_data
 			    (cpu_entries[i].name, 0664,
-			    cpu_dir, cpu_entries[i].fops, p))
+			    cpu_dir, cpu_entries[i].fops, p)) {
 				tag_pr_notice
 				("%s(), create /proc/cpufreq/%s/%s failed\n",
-				__func__, p->name, entries[i].name);
+				__func__, p->name, cpu_entries[i].name);
+				goto fail;
+			}
 		}
 	}
 
 	return 0;
+fail:
+	cpufreq_procfs_exit();
+	return -ENOMEM;
+#endif
 }

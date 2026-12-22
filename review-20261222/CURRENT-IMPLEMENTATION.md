@@ -1,41 +1,42 @@
 # FPSGO implementation handoff — component link authorized, final link gated
 
-**Source-publication status: NO FULL BUILD YET.** User now authorizes parent
-publication of verified FPSGO changes as well as main/KSU. Parent alone preserves
-all work and creates/commits/merges/pushes `eternal-fpsgo-test`; no agent-side Git
-mutation. Parent progress reported `79b391c50` (platform committed after sanitizer
-rerun), with final KSU/scheduler handoff still pending; not polled/applied here.
-The two-pass fourth config candidate is now prepared with only2 FPSGO symbols
-added and every non-FPSGO baseline symbol retained. See `CONFIG-PREPARATION.md`.
+**Source-publication status: NO FULL BUILD YET.** The exact parent-owned branch
+is now `eternal-optimised-fpsgo` (renamed by parent). Parent committed the core
+snapshot `9aa819a1c` and tests/config/docs `aac222311`, then started the merge of
+`ceea5e002` (KSU `89fdb5c7e`, scheduler `10444bb3b`, backend gate). Explicit
+delegation authorized resolving only the three conflicted source files plus
+necessary FPSGO selftests/docs; this agent does not stage/commit/merge/push.
+The three working files are resolved and focused tests pass; the index remains
+unmerged deliberately for parent review. See `MERGED-ACCEPTANCE.md`.
+Two new real olddefconfig passes retain all4414 baseline symbols, with the same
+two FPSGO additions/config hash. See `CONFIG-PREPARATION.md`.
 `REMOTE-TESTS.md` defines the8 checkout-runnable host tests and separately labels
 unpublished/local native-proof prerequisites. Historical local artifact links
 below are citations, not required shipped files or final-link/activation claims.
 
 This supersedes the earlier blanket build freeze and standalone-CFI blocker
 in the preserved review notes. User now authorizes targeted compilation/LTO
-and a separate FPSGO vendor proposal. **No full kernel link on this stale tree**:
-parent final patches and KSU import have not arrived. No commits, push,
-packaging or device actions before parent review. Eventual FPSGO artifact is
+and a separate FPSGO vendor proposal. **No full kernel link**: a separate author
+owns the pending authenticated Next API5 compatibility follow-up; parent alone
+will apply it after merge review. The current111-file KSU import is unchanged.
+No agent commits/push, packaging or device actions. Eventual FPSGO artifact is
 **boot-ksu only**; no alternative root/non-KSU FPSGO image.
-Parent additionally owns the pending perfmgr/boostctrl/topology/DRAM publication
-and unwind changes, CPU/touch parser-batch/pair aliases, scheduler S1-S3,
-VCU/PPM/CM platform fixes and new KSU import. **Do not manually reconcile these
-in-flight hunks**; wait for the final parent commit/patch handoff. With14GiB
-free, later approved full outputs are serial variants with `-j2`; no full build
-has started and no prior output is deleted to make room.
+The merge retains baseline perfmgr/boostctrl/topology/DRAM unwind, CPU/touch
+parser-batch/pair aliases, scheduler bounds/cache/lifecycle and VCU/PPM/CM/backend
+fixes alongside FPSGO. Later approved full outputs remain serial variants with
+`-j2`; no full build has started and no prior output is deleted to make room.
 Boot templates are exclusively under `/home/adrish/Desktop/last/`; the
 boot-pipeline worker owns inspection/selection/pipeline updates. No older
 backup/December11/other Desktop image may be used. This work does not choose
 or edit templates; the later FPSGO `boot-ksu` must use the worker's matching
 template from `last/`.
 Parent alone owns commits/branches/merges/push unless later explicitly delegated.
-Read-only reconciliation plan/path inventory is in
-`reconciliation-plan-20261222/PLAN.md` and `path-conflicts.json`: propose
-`eternal-fpsgo-test`, preserve all local work first, then merge final baseline
-without rewriting the divergent old remote. One snapshot at parent `fd47cc6856b2`
-has two overlapping paths (touch and schedutil); this is not final reconciliation
-or a promise of only two eventual conflicts. KSU111-file manifest is pending
-verification. Reviewed engineering-property templates remain unchanged test
+The read-only plan in `reconciliation-plan-20261222/` is a historical snapshot,
+including its old proposed branch name and two overlaps at `fd47cc6856b2`.
+The actual merge had three conflicted paths (perfmgr, touch, schedutil).
+The current KSU111-file mapping matches pinned `448a87405` and the merge baseline
+byte-for-byte; the pending Next follow-up will require a separate parent check.
+Never rewrite the divergent old remote. Reviewed engineering-property templates remain unchanged test
 candidates only; no AVB/SELinux disable or production-certification claim.
 
 ## Actual target CFI result

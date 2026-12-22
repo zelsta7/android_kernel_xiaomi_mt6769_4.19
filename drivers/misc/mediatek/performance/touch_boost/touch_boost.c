@@ -87,6 +87,8 @@ static int tb_copy_int(const char __user *ubuf, size_t cnt, int *value)
 		return -EINVAL;
 	if (copy_from_user(buf, ubuf, cnt))
 		return -EFAULT;
+	if (memchr(buf, '\0', cnt))
+		return -EINVAL;
 	buf[cnt] = '\0';
 	p = strim(buf);
 	if (!*p)
@@ -315,11 +317,11 @@ static int perfmgr_enable_proc_show(struct seq_file *m, void *v)
 	return 0;
 }
 
-static void tb_set_enable(int value)
+/* Caller holds boost_lock, including while committing a complete usrtch batch. */
+static void tb_set_enable_locked(int value)
 {
 	unsigned long flags;
 
-	mutex_lock(&boost_lock);
 	spin_lock_irqsave(&touch_event_lock, flags);
 	WRITE_ONCE(enable, value);
 	if (!value)
@@ -329,6 +331,12 @@ static void tb_set_enable(int value)
 		hrtimer_try_to_cancel(&touch_timer);
 		tb_release_locked();
 	}
+}
+
+static void tb_set_enable(int value)
+{
+	mutex_lock(&boost_lock);
+	tb_set_enable_locked(value);
 	mutex_unlock(&boost_lock);
 }
 
@@ -361,7 +369,9 @@ static ssize_t perfmgr_boost_duration_proc_write(struct file *file,
 	if (value < BOOST_DURATION_MIN || value > BOOST_DURATION_MAX)
 		return -EINVAL;
 
+	mutex_lock(&boost_lock);
 	WRITE_ONCE(boost_duration, value);
+	mutex_unlock(&boost_lock);
 	return cnt;
 }
 
@@ -379,7 +389,9 @@ static ssize_t perfmgr_boost_up_proc_write(struct file *file,
 
 	if (ret)
 		return ret;
+	mutex_lock(&boost_lock);
 	WRITE_ONCE(boost_up, value);
+	mutex_unlock(&boost_lock);
 	return cnt;
 }
 
@@ -397,7 +409,9 @@ static ssize_t perfmgr_boost_down_proc_write(struct file *file,
 
 	if (ret)
 		return ret;
+	mutex_lock(&boost_lock);
 	WRITE_ONCE(boost_down, value);
+	mutex_unlock(&boost_lock);
 	return cnt;
 }
 
@@ -417,8 +431,8 @@ static ssize_t perfmgr_force_stop_boost_proc_write(struct file *file,
 	if (ret)
 		return ret;
 
+	mutex_lock(&boost_lock);
 	if (value == 1) {
-		mutex_lock(&boost_lock);
 		/* One-shot stop: discard old input, but allow subsequent touches. */
 		spin_lock_irqsave(&touch_event_lock, flags);
 		touch_pending = false;
@@ -426,10 +440,10 @@ static ssize_t perfmgr_force_stop_boost_proc_write(struct file *file,
 		hrtimer_try_to_cancel(&touch_timer);
 		tb_release_locked();
 		WRITE_ONCE(force_stop_boost, 0);
-		mutex_unlock(&boost_lock);
 	} else {
 		WRITE_ONCE(force_stop_boost, value);
 	}
+	mutex_unlock(&boost_lock);
 
 	return cnt;
 }
@@ -505,7 +519,7 @@ PROC_FOPS_RW(force_stop_boost);
 PROC_FOPS_RW(boost_up);
 PROC_FOPS_RW(boost_down);
 
-static int tb_set_duration(long long value)
+static int tb_parse_duration(long long value, unsigned int *result)
 {
 	long long ms;
 
@@ -516,7 +530,7 @@ static int tb_set_duration(long long value)
 		ms = BOOST_DURATION_MIN;
 	if (ms > BOOST_DURATION_MAX)
 		ms = BOOST_DURATION_MAX;
-	WRITE_ONCE(boost_duration, (unsigned int)ms);
+	*result = (unsigned int)ms;
 	return 0;
 }
 
@@ -546,6 +560,17 @@ static int perfmgr_usrtch_proc_show(struct seq_file *m, void *v)
 static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 		const char __user *ubuf, size_t cnt, loff_t *pos)
 {
+	struct {
+		int enable;
+		int touch_opp;
+		int cluster_opp[CLUSTER_MAX];
+		unsigned int duration;
+		int active_time;
+#ifdef CONFIG_MTK_FPSGO_V3
+		int time_to_last_touch;
+#endif
+		bool disable;
+	} next;
 	char *buf, *cursor, *tok, *p;
 	int val, id, opp, i;
 	long long duration;
@@ -554,6 +579,10 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 	buf = perfmgr_copy_from_user_for_proc(ubuf, cnt);
 	if (!buf)
 		return -EINVAL;
+	if (memchr(buf, '\0', cnt)) {
+		free_page((unsigned long)buf);
+		return -EINVAL;
+	}
 
 	for (p = buf; *p; p++) {
 		if (*p == '^')
@@ -563,6 +592,17 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 		free_page((unsigned long)buf);
 		return -EINVAL;
 	}
+	/* Validate a private snapshot; neither failed writes nor workers see a prefix. */
+	mutex_lock(&boost_lock);
+	next.enable = READ_ONCE(enable);
+	next.touch_opp = touch_boost_opp;
+	memcpy(next.cluster_opp, boost_opp_cluster, sizeof(next.cluster_opp));
+	next.duration = READ_ONCE(boost_duration);
+	next.active_time = READ_ONCE(active_time);
+#ifdef CONFIG_MTK_FPSGO_V3
+	next.time_to_last_touch = READ_ONCE(time_to_last_touch);
+#endif
+	next.disable = false;
 	cursor = buf;
 	while ((tok = tb_next_token(&cursor)) != NULL) {
 		if (!strcmp(tok, "enable")) {
@@ -572,7 +612,9 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 				ret = -EINVAL;
 				break;
 			}
-			tb_set_enable(val ? 1 : 0);
+			next.enable = val ? 1 : 0;
+			if (!next.enable)
+				next.disable = true;
 		} else if (!strcmp(tok, "touch_opp")) {
 			char *arg = tb_next_token(&cursor);
 
@@ -581,12 +623,10 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 				break;
 			}
 			if (val >= 0 && val <= TOUCH_OPP_MAX) {
-				mutex_lock(&boost_lock);
-				touch_boost_opp = val;
+				next.touch_opp = val;
 				for (i = 0; i < policy_num; i++)
-					boost_opp_cluster[i] =
+					next.cluster_opp[i] =
 						tb_clamp_opp(val, i);
-				mutex_unlock(&boost_lock);
 			} else {
 				ret = -EINVAL;
 				break;
@@ -603,16 +643,14 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 			}
 			if (id >= 0 && id < policy_num &&
 			    opp >= -2 && opp <= TOUCH_OPP_MAX) {
-				mutex_lock(&boost_lock);
 				if (opp == -2)
-					boost_opp_cluster[id] = -1;
+					next.cluster_opp[id] = -1;
 				else if (opp == -1)
-					boost_opp_cluster[id] =
-						tb_clamp_opp(touch_boost_opp, id);
+					next.cluster_opp[id] =
+						tb_clamp_opp(next.touch_opp, id);
 				else
-					boost_opp_cluster[id] =
+					next.cluster_opp[id] =
 						tb_clamp_opp(opp, id);
-				mutex_unlock(&boost_lock);
 			} else {
 				ret = -EINVAL;
 				break;
@@ -624,7 +662,7 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 				ret = -EINVAL;
 				break;
 			}
-			ret = tb_set_duration(duration);
+			ret = tb_parse_duration(duration, &next.duration);
 			if (ret)
 				break;
 		} else if (!strcmp(tok, "active_time")) {
@@ -638,7 +676,7 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 				val = 0;
 			if (val > ACTIVE_TIME_MAX_US)
 				val = ACTIVE_TIME_MAX_US;
-			WRITE_ONCE(active_time, val);
+			next.active_time = val;
 #ifdef CONFIG_MTK_FPSGO_V3
 		} else if (!strcmp(tok, "time_to_last_touch")) {
 			char *arg = tb_next_token(&cursor);
@@ -647,7 +685,7 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 				ret = -EINVAL;
 				break;
 			}
-			WRITE_ONCE(time_to_last_touch, val);
+			next.time_to_last_touch = val;
 #endif
 		} else {
 			ret = -EINVAL;
@@ -655,6 +693,21 @@ static ssize_t perfmgr_usrtch_proc_write(struct file *file,
 		}
 	}
 
+	if (!ret) {
+		/* A valid disable/re-enable batch must still discard old pending input. */
+		if (next.disable && next.enable)
+			tb_set_enable_locked(0);
+		touch_boost_opp = next.touch_opp;
+		memcpy(boost_opp_cluster, next.cluster_opp,
+		       sizeof(boost_opp_cluster));
+		WRITE_ONCE(boost_duration, next.duration);
+		WRITE_ONCE(active_time, next.active_time);
+#ifdef CONFIG_MTK_FPSGO_V3
+		WRITE_ONCE(time_to_last_touch, next.time_to_last_touch);
+#endif
+		tb_set_enable_locked(next.enable);
+	}
+	mutex_unlock(&boost_lock);
 	free_page((unsigned long)buf);
 	if (ret)
 		return ret;

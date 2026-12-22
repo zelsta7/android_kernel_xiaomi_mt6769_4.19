@@ -87,6 +87,10 @@ struct cmdq_flush_item {
 	cmdq_async_flush_cb err_cb;
 	void *err_data;
 	s32 err;
+	/* Serialize early mailbox completion with threaded submission. */
+	spinlock_t submit_lock;
+	bool submitted;
+	bool callback_pending;
 };
 
 static s8 cmdq_subsys_base_to_id(struct cmdq_base *clt_base, u32 base)
@@ -193,6 +197,10 @@ struct cmdq_client *cmdq_mbox_create(struct device *dev, int index)
 	priv->pool_limit = CMDQ_MBOX_BUF_LIMIT;
 	priv->flushq = create_singlethread_workqueue("cmdq_flushq");
 	client->cl_priv = (void *)priv;
+	if (!priv->flushq) {
+		cmdq_mbox_destroy(client);
+		return ERR_PTR(-ENOMEM);
+	}
 
 	mutex_init(&client->chan_mutex);
 
@@ -1771,8 +1779,8 @@ done:
 #endif
 }
 
-s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
-	cmdq_async_flush_cb cb, void *data)
+static s32 cmdq_pkt_flush_async_impl(struct cmdq_pkt *pkt,
+	cmdq_async_flush_cb cb, void *data, bool completion_error)
 {
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
 	struct cmdq_flush_item *item = cmdq_prepare_flush_tiem(pkt);
@@ -1808,13 +1816,28 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 
 	mutex_lock(&client->chan_mutex);
 	err = mbox_send_message(client->chan, pkt);
-	if (!pkt->task_alloc)
+#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
+	if (err >= 0 && !pkt->task_alloc)
 		err = -ENOMEM;
+#else
+	/*
+	 * Raw callers (notably secure loops) rely on this legacy submit error.
+	 * Managed wrappers instead consume the accepted completion exactly once.
+	 */
+	if (err >= 0 && !completion_error && !pkt->task_alloc)
+		err = -ENOMEM;
+#endif
 	/* We can send next packet immediately, so just call txdone. */
 	mbox_client_txdone(client->chan, 0);
 	mutex_unlock(&client->chan_mutex);
 
 	return err;
+}
+
+s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
+	cmdq_async_flush_cb cb, void *data)
+{
+	return cmdq_pkt_flush_async_impl(pkt, cb, data, false);
 }
 EXPORT_SYMBOL(cmdq_pkt_flush_async);
 
@@ -1942,47 +1965,89 @@ static void cmdq_pkt_flush_q_cb_work(struct work_struct *w)
 
 	data.data = item_q->data;
 	data.err = item_q->err;
-	item_q->cb(data);
+	if (item_q->cb)
+		item_q->cb(data);
 	kfree(item_q);
 }
 #endif
 
+#if !IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
 static void cmdq_pkt_flush_q_cb(struct cmdq_cb_data data)
 {
 	struct cmdq_flush_item *item_q = (struct cmdq_flush_item *)data.data;
 	struct cmdq_client *cl = item_q->pkt->cl;
 	struct client_priv *priv = cl->cl_priv;
+	unsigned long flags;
+	bool submitted;
 
+	spin_lock_irqsave(&item_q->submit_lock, flags);
 	item_q->err = data.err;
-	queue_work(priv->flushq, &item_q->work);
+	item_q->callback_pending = true;
+	submitted = item_q->submitted;
+	spin_unlock_irqrestore(&item_q->submit_lock, flags);
+	if (submitted)
+		queue_work(priv->flushq, &item_q->work);
 }
+#endif
 
 s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data)
 {
-	struct cmdq_flush_item *item_q = kzalloc(sizeof(*item_q), GFP_KERNEL);
+	struct cmdq_flush_item *item_q;
+	struct cmdq_client *client = pkt ? pkt->cl : NULL;
+	struct client_priv *priv;
+	unsigned long flags;
+	bool pending;
 	s32 err;
 
+	/* Other controllers do not provide the terminal-completion contract. */
+	if (!client || !cmdq_mbox_is_native(client->chan))
+		return -EOPNOTSUPP;
+
+	priv = client->cl_priv;
+	item_q = kzalloc(sizeof(*item_q), GFP_KERNEL);
 	if (!item_q)
 		return -ENOMEM;
 
 	item_q->cb = cb;
 	item_q->data = data;
 	item_q->pkt = pkt;
+	spin_lock_init(&item_q->submit_lock);
 
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
 
 	INIT_WORK(&item_q->work, cmdq_pkt_flush_q_wait_work);
 	err = cmdq_pkt_flush_async(pkt, NULL, NULL);
-	if (err >= 0) {
-		struct cmdq_cb_data data = {.data = item_q, .err = 0};
-
-		cmdq_pkt_flush_q_cb(data);
-	}
+	if (err >= 0)
+		item_q->callback_pending = true;
 #else
 	INIT_WORK(&item_q->work, cmdq_pkt_flush_q_cb_work);
-	err = cmdq_pkt_flush_async(pkt, cmdq_pkt_flush_q_cb, item_q);
+	err = cmdq_pkt_flush_async_impl(pkt, cmdq_pkt_flush_q_cb, item_q, true);
 #endif
+	/*
+	 * Do not transfer ownership to the user callback until submit has
+	 * stopped accessing the packet. A rejected mailbox message has no
+	 * callback; an accepted non-EXT message reports even early execution
+	 * failure through its callback, not through task_alloc.
+	 */
+	if (err < 0) {
+		kfree(item_q);
+		return err;
+	}
+	spin_lock_irqsave(&item_q->submit_lock, flags);
+	/* Preserve an early execution error for callers such as VCU. */
+	if (item_q->callback_pending && item_q->err < 0) {
+		err = item_q->err;
+		spin_unlock_irqrestore(&item_q->submit_lock, flags);
+		kfree(item_q);
+		return err;
+	}
+	item_q->submitted = true;
+	pending = item_q->callback_pending;
+	spin_unlock_irqrestore(&item_q->submit_lock, flags);
+	/* Work may free item_q immediately, so queue only after unlocking. */
+	if (pending)
+		queue_work(priv->flushq, &item_q->work);
 	return err;
 }
 EXPORT_SYMBOL(cmdq_pkt_flush_threaded);

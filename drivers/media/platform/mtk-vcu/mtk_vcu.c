@@ -825,6 +825,8 @@ static void vcu_gce_flush_callback(struct cmdq_cb_data data)
 	int gce_order;
 
 	buff = (struct gce_callback_data *)data.data;
+	if (data.err < 0)
+		pr_err_ratelimited("[VCU] GCE completion failed: %d\n", data.err);
 	i = (buff->cmdq_buff.codec_type == VCU_VDEC) ? VCU_VDEC : VCU_VENC;
 	core_id = buff->cmdq_buff.core_id;
 
@@ -1131,6 +1133,7 @@ static int vcu_gce_cmd_flush(struct mtk_vcu *vcu,
 		vcu_gce_flush_callback, (void *)&vcu_ptr->gce_info[gce_idx].buff[gce_order]);
 
 	if (ret < 0) {
+		/* Threaded submit guarantees no callback on a negative return. */
 		struct cmdq_cb_data failed = {
 			.data = &vcu->gce_info[gce_idx].buff[gce_order],
 			.err = ret,

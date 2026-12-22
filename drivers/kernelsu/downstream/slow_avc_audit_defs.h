@@ -14,12 +14,15 @@
 #ifndef __KSU_H_SLOW_AVC_AUDIT_HOOK
 #define __KSU_H_SLOW_AVC_AUDIT_HOOK
 
-static bool ksu_selinux_hide_enabled;
-static u32 cached_su_sid;
-static u32 priv_app_sid __read_mostly = 0;
+extern bool ksu_avc_spoof_enabled;
+extern u32 su_sid;
+extern u32 priv_app_sid;
 
 static inline int ksu_selinux_get_sids()
 {
+	int ret = security_secctx_to_secid("u:r:su:s0", strlen("u:r:su:s0"), &su_sid);
+	if (ret || !su_sid)
+		return ret ? ret : -ENODATA;
 	int err = security_secctx_to_secid("u:r:priv_app:s0:c512,c768", strlen("u:r:priv_app:s0:c512,c768"), &priv_app_sid);
 	if (!err)
 		pr_info("selinux_hide: priv_app_sid: %u\n", priv_app_sid);
@@ -32,17 +35,16 @@ static inline int ksu_selinux_get_sids()
 
 static __always_inline void ksu_slow_avc_audit_inline(u32 *tsid)
 {
-	if (unlikely(!ksu_selinux_hide_enabled))
+	if (unlikely(!READ_ONCE(ksu_avc_spoof_enabled) || !su_sid || !priv_app_sid))
 		return;
 
 	// won't happen. this is unreachable if so
 	//if (unlikely(!priv_app_sid))
 	//	return;
 
-	if (*tsid != cached_su_sid)
+	if (*tsid != su_sid)
 		return;
 
-	pr_info("selinux_hide: slow_avc_audit: replace tsid: %u with priv_app_sid: %u\n", *tsid, priv_app_sid);
 	*tsid = priv_app_sid;
 }
 

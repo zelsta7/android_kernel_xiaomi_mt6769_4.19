@@ -5,7 +5,11 @@ void ksu_throne_tracker_init();
 
 void ksu_throne_tracker_exit();
 
-void track_throne(bool prune_only);
+#define TRACK_THRONE_PRUNE_ONLY (1U << 0)
+#define TRACK_THRONE_FROM_RENAMEAT (1U << 1)
+#define TRACK_THRONE_FORCE_SYNCHRONOUS (1U << 2)
+extern struct mutex throne_tracker_mutex;
+void track_throne(unsigned int flags);
 
 /*
  * small helper to check if file exists

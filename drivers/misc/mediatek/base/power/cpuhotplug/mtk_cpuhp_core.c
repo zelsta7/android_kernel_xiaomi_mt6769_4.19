@@ -145,7 +145,6 @@ static int cpuhp_cpu_up(unsigned int cpu)
 	return rc;
 }
 
-#ifdef CONFIG_PM_SLEEP
 static int cpuhp_pm_callback(struct notifier_block *nb,
 			     unsigned long action, void *ptr)
 {
@@ -164,25 +163,41 @@ static int cpuhp_pm_callback(struct notifier_block *nb,
 
 	return NOTIFY_OK;
 }
-#endif
+
+static struct notifier_block cpuhp_pm_nb = {
+	.notifier_call = cpuhp_pm_callback,
+};
 
 static int __init cpuhp_init(void)
 {
-	int rc;
+	int rc, hp_state;
 
 	pr_debug("%s+\n", __func__);
 
-	cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
+	hp_state = cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
 				"hps/cpuhotplug",
 				cpuhp_cpu_up,
 				cpuhp_cpu_dead);
+	if (hp_state < 0)
+		return hp_state;
 
-	pm_notifier(cpuhp_pm_callback, 0);
-	ppm_notifier();
 	rc = cpuhp_platform_init();
+	if (rc)
+		goto remove_cpuhp;
+	rc = register_pm_notifier(&cpuhp_pm_nb);
+	if (rc)
+		goto remove_cpuhp;
+	rc = ppm_notifier();
+	if (rc)
+		goto unregister_pm;
 
 	pr_debug("%s-\n", __func__);
 
+	return rc;
+unregister_pm:
+	unregister_pm_notifier(&cpuhp_pm_nb);
+remove_cpuhp:
+	cpuhp_remove_state_nocalls(hp_state);
 	return rc;
 }
 late_initcall(cpuhp_init);

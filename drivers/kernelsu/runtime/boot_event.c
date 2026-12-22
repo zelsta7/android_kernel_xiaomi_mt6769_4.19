@@ -1,5 +1,5 @@
-static bool ksu_module_mounted __read_mostly = false;
-static bool ksu_boot_completed __read_mostly = false;
+bool ksu_module_mounted __read_mostly = false;
+bool ksu_boot_completed __read_mostly = false;
 
 void on_post_fs_data(void)
 {
@@ -52,9 +52,10 @@ void on_module_mounted(void)
 void on_boot_completed(void)
 {
 	ksu_boot_completed = true;
+	ksu_avc_spoof_late_init();
 	pr_info("on_boot_completed!\n");
 	// Full scan on boot so the manager is crowned before its first query.
-	track_throne(false);
+	track_throne(0);
 #ifdef CONFIG_KSU_HOSTSREDIRECT
 	ksu_hostsredirect_init();
 #endif

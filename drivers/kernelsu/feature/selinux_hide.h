@@ -18,6 +18,12 @@
 
 void ksu_selinux_hide_init();
 void ksu_selinux_hide_exit();
+extern bool ksu_selinux_hide_enabled;
+extern bool ksu_avc_spoof_enabled;
+extern struct page *ksu_fake_status_page;
+extern u32 su_sid;
+extern u32 priv_app_sid;
+void ksu_avc_spoof_late_init(void);
 
 static int sepol_expected_argc(u32 cmd);
 

@@ -6,17 +6,14 @@
 
 enum ksu_manager_type {
 	KSU_MANAGER_UNKNOWN = 0,
+	KSU_MANAGER_OFFICIAL,
 	KSU_MANAGER_KSUN,
 	KSU_MANAGER_BKSU,
-	KSU_MANAGER_KAZESU,
-	KSU_MANAGER_FINASU,
-	KSU_MANAGER_SUKISU,
-	KSU_MANAGER_XXSU,
 };
 
-bool is_manager_apk(char *path);
-enum ksu_manager_type ksu_detect_manager_apk(char *path);
-void ksu_set_manager_type(enum ksu_manager_type type);
+/* 1 trusted, 0 rejected, negative errno for a scan that must be retried. */
+int is_manager_apk(char *path, u8 *signature_index);
+enum ksu_manager_type ksu_manager_type_from_signature_index(u8 signature_index);
 enum ksu_manager_type ksu_get_manager_type(void);
 u32 ksu_get_manager_version(void);
 const char *ksu_get_manager_version_tag(void);

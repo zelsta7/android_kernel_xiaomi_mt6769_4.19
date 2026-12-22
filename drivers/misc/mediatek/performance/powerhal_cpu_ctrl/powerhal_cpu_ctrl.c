@@ -20,6 +20,7 @@
 #include <linux/cpumask.h>
 #include <linux/pm_qos.h>
 #include <linux/mutex.h>
+#include <linux/mm.h>
 
 #include "mtk_perfmgr_internal.h"
 
@@ -37,9 +38,8 @@ static unsigned int *opp_table[CLUSTER_MAX];
 static int cpu_mapping_policy[CORE_MAX];
 static struct cpu_freq_limit core_freq_to_set[CORE_MAX];
 static struct cpu_freq_limit policy_freq_to_set[CLUSTER_MAX];
-static struct freq_qos_request *freq_min_request;
-static struct freq_qos_request *freq_max_request;
-static bool freq_req_added[CLUSTER_MAX];
+static struct freq_qos_request freq_min_request[CLUSTER_MAX];
+static struct freq_qos_request freq_max_request[CLUSTER_MAX];
 static DEFINE_MUTEX(phcc_lock);
 
 static int phcc_cmp_uint_desc(const void *a, const void *b)
@@ -51,6 +51,99 @@ static int phcc_cmp_uint_desc(const void *a, const void *b)
 		return 1;
 	if (va > vb)
 		return -1;
+	return 0;
+}
+
+static int phcc_parse_freqs(const char __user *ubuf, size_t cnt,
+		int *vals, int max_vals)
+{
+	char *buf, *tmp, *tok;
+	int n = 0;
+
+	if (!cnt || cnt >= PAGE_SIZE)
+		return -EINVAL;
+	buf = perfmgr_copy_from_user_for_proc(ubuf, cnt);
+	if (!buf)
+		return -EINVAL;
+	if (memchr(buf, '\0', cnt)) {
+		n = -EINVAL;
+		goto out;
+	}
+	tmp = strim(buf);
+	while ((tok = strsep(&tmp, " \t\r\n")) != NULL) {
+		if (!*tok)
+			continue;
+		if (n == max_vals || kstrtoint(tok, 10, &vals[n])) {
+			n = -EINVAL;
+			break;
+		}
+		n++;
+	}
+out:
+	free_page((unsigned long)buf);
+	return n;
+}
+
+/* Update only our requests, never the aggregate constraints of other clients. */
+static int phcc_set_policy(int p, const struct cpu_freq_limit *from,
+		const struct cpu_freq_limit *to)
+{
+	struct freq_qos_request *first = &freq_max_request[p];
+	struct freq_qos_request *second = &freq_min_request[p];
+	int first_val = to->max, second_val = to->min;
+	int old_first = from->max;
+	int ret, rollback;
+
+	/* Avoid a transient inverted interval when lowering both limits. */
+	if (to->max < from->min) {
+		first = &freq_min_request[p];
+		second = &freq_max_request[p];
+		first_val = to->min;
+		second_val = to->max;
+		old_first = from->min;
+	}
+	ret = freq_qos_update_request(first, first_val);
+	if (ret < 0)
+		return ret;
+	ret = freq_qos_update_request(second, second_val);
+	if (ret < 0) {
+		rollback = freq_qos_update_request(first, old_first);
+		if (rollback < 0)
+			pr_err("policy %d rollback failed: %d\n", p, rollback);
+		return ret;
+	}
+	return 0;
+}
+
+/* Caller holds phcc_lock; publish readback only after the whole write succeeds. */
+static int phcc_apply_limits(int first, int count,
+		const struct cpu_freq_limit *limits)
+{
+	int i, p, ret, rollback;
+
+	for (i = 0; i < count; i++) {
+		p = first + i;
+		ret = phcc_set_policy(p, &policy_freq_to_set[p], &limits[i]);
+		if (ret < 0) {
+			pr_err("policy %d update failed: %d\n", p, ret);
+			while (--i >= 0) {
+				p = first + i;
+				rollback = phcc_set_policy(p, &limits[i],
+						&policy_freq_to_set[p]);
+				if (rollback < 0)
+					pr_err("policy %d rollback failed: %d\n",
+						p, rollback);
+			}
+			return ret;
+		}
+	}
+	for (i = 0; i < count; i++)
+		policy_freq_to_set[first + i] = limits[i];
+	for (i = 0; i < CORE_MAX; i++) {
+		p = cpu_mapping_policy[i];
+		if (p >= first && p < first + count)
+			core_freq_to_set[i] = policy_freq_to_set[p];
+	}
 	return 0;
 }
 
@@ -70,85 +163,39 @@ static int perfmgr_perfserv_freq_proc_show(struct seq_file *m, void *v)
 static ssize_t perfmgr_perfserv_freq_proc_write(struct file *file,
 		const char __user *ubuf, size_t cnt, loff_t *pos)
 {
-	char *buf, *s, *tok, *tmp;
+	struct cpu_freq_limit limit;
 	int vals[3];
-	int n = 0;
-	int cpu, min, max, policy, i, ret;
+	int cpu, min, max, policy, ret;
 	int eff_max;
 
-	buf = perfmgr_copy_from_user_for_proc(ubuf, cnt);
-	if (!buf)
+	ret = phcc_parse_freqs(ubuf, cnt, vals, ARRAY_SIZE(vals));
+	if (ret != ARRAY_SIZE(vals))
 		return -EINVAL;
-
-	s = strim(buf);
-	tmp = s;
-	while ((tok = strsep(&tmp, " \t\r\n")) != NULL) {
-		if (!*tok)
-			continue;
-		if (n >= 3 || kstrtoint(tok, 10, &vals[n]))
-			goto invalid;
-		if (vals[n] < 0)
-			goto invalid;
-		n++;
-	}
-	if (n != 3)
-		goto invalid;
 
 	cpu = vals[0];
 	min = vals[1];
 	max = vals[2];
 
-	if (cpu < 0 || cpu >= CORE_MAX || cpu >= nr_cpu_ids)
-		goto invalid;
+	if (cpu < 0 || cpu >= CORE_MAX || cpu >= nr_cpu_ids ||
+	    min < 0 || max < 0)
+		return -EINVAL;
 	policy = cpu_mapping_policy[cpu];
 	if (policy < 0 || policy >= policy_num)
-		goto invalid;
+		return -EINVAL;
 	if (max != 0 && max < min)
-		goto invalid;
+		return -EINVAL;
 	eff_max = (max != 0) ? max : opp_table[policy][0];
 	if (min > opp_table[policy][0] || min > eff_max)
-		goto invalid;
+		return -EINVAL;
 
+	limit.min = min;
+	limit.max = eff_max;
 	mutex_lock(&phcc_lock);
-	if (!freq_req_added[policy]) {
-		mutex_unlock(&phcc_lock);
-		goto invalid;
-	}
-
-	ret = freq_qos_update_request(&freq_max_request[policy], eff_max);
-	if (ret < 0) {
-		pr_info("max update fail policy=%d max=%d ret=%d\n",
-			policy, eff_max, ret);
-		mutex_unlock(&phcc_lock);
-		goto out_err;
-	}
-	ret = freq_qos_update_request(&freq_min_request[policy], min);
-	if (ret < 0) {
-		pr_info("min update fail policy=%d min=%d ret=%d\n",
-			policy, min, ret);
-		mutex_unlock(&phcc_lock);
-		goto out_err;
-	}
-
-	policy_freq_to_set[policy].min = min;
-	policy_freq_to_set[policy].max = eff_max;
-	for (i = 0; i < CORE_MAX; i++) {
-		if (cpu_mapping_policy[i] == policy) {
-			core_freq_to_set[i].min = min;
-			core_freq_to_set[i].max = eff_max;
-		}
-	}
+	ret = phcc_apply_limits(policy, 1, &limit);
 	mutex_unlock(&phcc_lock);
-
-	free_page((unsigned long)buf);
+	if (ret < 0)
+		return ret;
 	return cnt;
-
-out_err:
-	free_page((unsigned long)buf);
-	return ret;
-invalid:
-	free_page((unsigned long)buf);
-	return -EINVAL;
 }
 
 PROC_FOPS_RW(perfserv_freq);
@@ -169,43 +216,22 @@ static int perfmgr_perfserv_freq_pair_proc_show(struct seq_file *m, void *v)
 static ssize_t perfmgr_perfserv_freq_pair_proc_write(struct file *file,
 		const char __user *ubuf, size_t cnt, loff_t *pos)
 {
-	char *buf, *s, *tok, *tmp;
 	int vals[CLUSTER_MAX * 2];
-	int mins[CLUSTER_MAX], maxs[CLUSTER_MAX];
-	int n = 0;
-	int pairs, i, j, ret = 0;
+	struct cpu_freq_limit limits[CLUSTER_MAX];
+	int n, pairs, i, ret;
 	int cluster_max, min, max, eff_max;
 
-	buf = perfmgr_copy_from_user_for_proc(ubuf, cnt);
-	if (!buf)
-		return -EINVAL;
-
-	s = strim(buf);
-	tmp = s;
-	while ((tok = strsep(&tmp, " \t\r\n")) != NULL) {
-		if (!*tok)
-			continue;
-		if (n >= CLUSTER_MAX * 2 ||
-		    kstrtoint(tok, 10, &vals[n]))
-			goto invalid;
-		n++;
-	}
+	n = phcc_parse_freqs(ubuf, cnt, vals, ARRAY_SIZE(vals));
 	if (n < 2 || (n & 1))
-		goto invalid;
+		return -EINVAL;
 
 	pairs = n / 2;
 	if (pairs != policy_num || pairs <= 0)
-		goto invalid;
+		return -EINVAL;
 
-	mutex_lock(&phcc_lock);
 	for (i = 0; i < pairs; i++) {
 		min = vals[2 * i];
 		max = vals[2 * i + 1];
-		if (!freq_req_added[i] || opp_count[i] <= 0) {
-			ret = -EINVAL;
-			goto unlock_err;
-		}
-
 		cluster_max = opp_table[i][0];
 		if (min < 0)
 			min = 0;
@@ -215,50 +241,18 @@ static ssize_t perfmgr_perfserv_freq_pair_proc_write(struct file *file,
 			eff_max = cluster_max;
 		else
 			eff_max = max;
-		if (min > eff_max) {
-			ret = -EINVAL;
-			goto unlock_err;
-		}
-		mins[i] = min;
-		maxs[i] = eff_max;
+		if (min > eff_max)
+			return -EINVAL;
+		limits[i].min = min;
+		limits[i].max = eff_max;
 	}
 
-	for (i = 0; i < pairs; i++) {
-		ret = freq_qos_update_request(&freq_max_request[i], maxs[i]);
-		if (ret < 0) {
-			pr_info("pair max update fail policy=%d max=%d ret=%d\n",
-				i, maxs[i], ret);
-			goto unlock_err;
-		}
-		ret = freq_qos_update_request(&freq_min_request[i], mins[i]);
-		if (ret < 0) {
-			pr_info("pair min update fail policy=%d min=%d ret=%d\n",
-				i, mins[i], ret);
-			goto unlock_err;
-		}
-
-		policy_freq_to_set[i].min = mins[i];
-		policy_freq_to_set[i].max = maxs[i];
-		for (j = 0; j < CORE_MAX; j++) {
-			if (cpu_mapping_policy[j] == i) {
-				core_freq_to_set[j].min = mins[i];
-				core_freq_to_set[j].max = maxs[i];
-			}
-		}
-	}
+	mutex_lock(&phcc_lock);
+	ret = phcc_apply_limits(0, pairs, limits);
 	mutex_unlock(&phcc_lock);
-	free_page((unsigned long)buf);
+	if (ret < 0)
+		return ret;
 	return cnt;
-
-unlock_err:
-	mutex_unlock(&phcc_lock);
-	if (ret >= 0)
-		ret = -EINVAL;
-	free_page((unsigned long)buf);
-	return ret;
-invalid:
-	free_page((unsigned long)buf);
-	return -EINVAL;
 }
 
 static int perfmgr_perfserv_freq_pair_proc_open(struct inode *inode,
@@ -277,22 +271,53 @@ static const struct file_operations perfmgr_perfserv_freq_pair_proc_fops = {
 	.write = perfmgr_perfserv_freq_pair_proc_write,
 };
 
+static void __init phcc_cleanup_policies(void)
+{
+	int p;
+
+	for (p = 0; p < CLUSTER_MAX; p++) {
+		if (freq_qos_request_active(&freq_max_request[p]))
+			freq_qos_remove_request(&freq_max_request[p]);
+		if (freq_qos_request_active(&freq_min_request[p]))
+			freq_qos_remove_request(&freq_min_request[p]);
+		kfree(opp_table[p]);
+		opp_table[p] = NULL;
+		opp_count[p] = 0;
+	}
+	for (p = 0; p < CORE_MAX; p++)
+		cpu_mapping_policy[p] = -1;
+	memset(core_freq_to_set, 0, sizeof(core_freq_to_set));
+	memset(policy_freq_to_set, 0, sizeof(policy_freq_to_set));
+	policy_num = 0;
+}
+
 static int __init phcc_init_policies(void)
 {
+	struct cpufreq_policy *policies[CLUSTER_MAX];
 	struct cpufreq_policy *policy;
 	struct cpufreq_frequency_table *pos;
 	unsigned int *table;
-	int cpu, next_cpu, p, count, idx, j, ret;
+	int cpu, p, count, idx, j, ret = 0, nr_policies = 0;
 
-	p = 0;
 	for_each_possible_cpu(cpu) {
 		policy = cpufreq_cpu_get(cpu);
 		if (!policy)
 			continue;
-		if (p >= CLUSTER_MAX) {
-			cpufreq_cpu_put(policy);
-			break;
+		for (p = 0; p < nr_policies; p++) {
+			if (policies[p] == policy)
+				break;
 		}
+		if (p < nr_policies) {
+			cpufreq_cpu_put(policy);
+			continue;
+		}
+		if (nr_policies == CLUSTER_MAX) {
+			cpufreq_cpu_put(policy);
+			ret = -E2BIG;
+			goto out;
+		}
+		/* Keep discovery and QoS installation on the same policy object. */
+		policies[nr_policies++] = policy;
 
 		count = 0;
 		if (policy->freq_table) {
@@ -301,14 +326,14 @@ static int __init phcc_init_policies(void)
 			}
 		}
 		if (count <= 0) {
-			cpufreq_cpu_put(policy);
-			continue;
+			ret = -EINVAL;
+			goto out;
 		}
 
 		table = kcalloc(count, sizeof(*table), GFP_KERNEL);
 		if (!table) {
-			cpufreq_cpu_put(policy);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto out;
 		}
 		idx = 0;
 		cpufreq_for_each_valid_entry(pos, policy->freq_table)
@@ -317,67 +342,25 @@ static int __init phcc_init_policies(void)
 
 		opp_table[p] = table;
 		opp_count[p] = count;
+		ret = freq_qos_add_request(&policy->constraints,
+				&freq_min_request[p], FREQ_QOS_MIN, 0);
+		if (ret < 0)
+			goto out;
+		ret = freq_qos_add_request(&policy->constraints,
+				&freq_max_request[p], FREQ_QOS_MAX, table[0]);
+		if (ret < 0)
+			goto out;
 		for_each_cpu(j, policy->related_cpus) {
 			if (j < CORE_MAX)
 				cpu_mapping_policy[j] = p;
 		}
-		p++;
-
-		next_cpu = cpumask_last(policy->related_cpus);
-		cpufreq_cpu_put(policy);
-		cpu = next_cpu;
 	}
-	policy_num = p;
-
-	if (policy_num > 0) {
-		freq_min_request = kcalloc(policy_num,
-				sizeof(*freq_min_request), GFP_KERNEL);
-		freq_max_request = kcalloc(policy_num,
-				sizeof(*freq_max_request), GFP_KERNEL);
-		if (!freq_min_request || !freq_max_request)
-			return -ENOMEM;
+	if (!nr_policies) {
+		ret = -ENODEV;
+		goto out;
 	}
 
-	p = 0;
-	for_each_possible_cpu(cpu) {
-		policy = cpufreq_cpu_get(cpu);
-		if (!policy)
-			continue;
-		if (p >= policy_num) {
-			cpufreq_cpu_put(policy);
-			break;
-		}
-		count = 0;
-		if (policy->freq_table) {
-			cpufreq_for_each_valid_entry(pos, policy->freq_table) {
-				count++;
-			}
-		}
-		if (count <= 0) {
-			cpufreq_cpu_put(policy);
-			continue;
-		}
-
-		ret = freq_qos_add_request(&policy->constraints,
-				&freq_min_request[p], FREQ_QOS_MIN, 0);
-		if (!ret)
-			ret = freq_qos_add_request(&policy->constraints,
-					&freq_max_request[p], FREQ_QOS_MAX,
-					opp_table[p][0]);
-		if (ret < 0) {
-			pr_info("freq_qos_add_request fail, policy=%d ret=%d\n",
-				p, ret);
-			freq_qos_remove_request(&freq_min_request[p]);
-		} else {
-			freq_req_added[p] = true;
-		}
-		p++;
-
-		next_cpu = cpumask_last(policy->related_cpus);
-		cpufreq_cpu_put(policy);
-		cpu = next_cpu;
-	}
-
+	policy_num = nr_policies;
 	for (p = 0; p < policy_num; p++) {
 		policy_freq_to_set[p].min = 0;
 		policy_freq_to_set[p].max = opp_table[p][0];
@@ -391,51 +374,78 @@ static int __init phcc_init_policies(void)
 			core_freq_to_set[j].max = 0;
 	}
 
-	return 0;
+out:
+	if (ret < 0)
+		phcc_cleanup_policies();
+	for (p = 0; p < nr_policies; p++)
+		cpufreq_cpu_put(policies[p]);
+	return ret < 0 ? ret : 0;
 }
 
-static void __init phcc_create_perfmgr_entries(void)
+static int __init phcc_create_perfmgr_entries(struct proc_dir_entry **legacy,
+					      struct proc_dir_entry **cpu_ctrl)
 {
-	if (!perfmgr_legacy_root) {
-		pr_info("create /proc/perfmgr/legacy failed\n");
-	} else if (!proc_create("perfserv_freq", 0644, perfmgr_legacy_root,
-			&perfmgr_perfserv_freq_pair_proc_fops)) {
+	*legacy = proc_create("perfserv_freq", 0644, perfmgr_legacy_root,
+			      &perfmgr_perfserv_freq_pair_proc_fops);
+	if (!*legacy) {
 		pr_info("create /proc/perfmgr/legacy/perfserv_freq failed\n");
+		return -ENOMEM;
 	}
 
-	if (!perfmgr_cpu_ctrl_root) {
-		pr_info("create /proc/perfmgr/boost_ctrl/cpu_ctrl failed\n");
-	} else if (!proc_create("perfserv_freq", 0644,
-			perfmgr_cpu_ctrl_root,
-			&perfmgr_perfserv_freq_pair_proc_fops)) {
+	*cpu_ctrl = proc_create("perfserv_freq", 0644, perfmgr_cpu_ctrl_root,
+				&perfmgr_perfserv_freq_pair_proc_fops);
+	if (!*cpu_ctrl) {
 		pr_info("create /proc/perfmgr/boost_ctrl/cpu_ctrl/perfserv_freq failed\n");
+		return -ENOMEM;
 	}
+	return 0;
 }
 
 static int __init powerhal_cpu_ctrl_init(void)
 {
 	struct proc_dir_entry *dir;
+	struct proc_dir_entry *legacy = NULL, *cpu_ctrl = NULL;
 	int i, ret;
 
 	for (i = 0; i < CORE_MAX; i++)
 		cpu_mapping_policy[i] = -1;
-
-	dir = proc_mkdir("powerhal_cpu_ctrl", NULL);
-	if (!dir)
+	/* Never publish these required aliases at the proc root by accident. */
+	if (!perfmgr_legacy_root || !perfmgr_cpu_ctrl_root)
 		return -ENOMEM;
 
-	if (!proc_create("perfserv_freq", 0644, dir,
-			 &perfmgr_perfserv_freq_proc_fops))
-		pr_info("create /proc/powerhal_cpu_ctrl/perfserv_freq failed\n");
-
 	ret = phcc_init_policies();
-	if (ret)
-		pr_info("policy init failed: %d\n", ret);
+	if (ret) {
+		pr_err("policy init failed: %d\n", ret);
+		return ret;
+	}
 
-	phcc_create_perfmgr_entries();
+	dir = proc_mkdir("powerhal_cpu_ctrl", NULL);
+	if (!dir) {
+		ret = -ENOMEM;
+		goto err_policies;
+	}
+
+	if (!proc_create("perfserv_freq", 0644, dir,
+			 &perfmgr_perfserv_freq_proc_fops)) {
+		ret = -ENOMEM;
+		goto err_proc;
+	}
+
+	ret = phcc_create_perfmgr_entries(&legacy, &cpu_ctrl);
+	if (ret)
+		goto err_proc;
 
 	pr_info("initialized, policies=%d\n", policy_num);
 	return 0;
+
+err_proc:
+	/* proc_remove drains active callbacks; retain QoS/tables until all finish. */
+	proc_remove(cpu_ctrl);
+	proc_remove(legacy);
+	proc_remove(dir);
+err_policies:
+	phcc_cleanup_policies();
+	return ret;
 }
 
 late_initcall_sync(powerhal_cpu_ctrl_init);

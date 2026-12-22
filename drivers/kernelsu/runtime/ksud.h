@@ -8,7 +8,7 @@ void ksu_ksud_exit();
 
 static void ksu_stop_input_hook_runtime();
 
-static bool ksu_vfs_read_hook __read_mostly;
-static bool ksu_input_hook __read_mostly;
+extern bool ksu_vfs_read_hook;
+extern bool ksu_input_hook;
 
 #endif
