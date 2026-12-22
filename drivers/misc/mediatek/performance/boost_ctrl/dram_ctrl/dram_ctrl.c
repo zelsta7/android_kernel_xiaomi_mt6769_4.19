@@ -4,6 +4,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -45,7 +46,8 @@
 #endif
 
 static int ddr_type;
-char qos_has_dts_support;
+static struct proc_dir_entry *dram_fallback_dir;
+static bool dram_fallback_owned;
 #ifdef MTK_QOS_SUPPORT
 /* QoS Method */
 static int ddr_now;
@@ -71,26 +73,35 @@ struct mtk_dram_ctrl {
 	int *perfs;
 	int curr_opp;
 	int qos_ctrl;
+	struct mtk_pm_qos_request ddr_request;
 };
 
-struct proc_dir_entry *dram_proc_parent;
-static struct mtk_pm_qos_request ddr_request;
+/* Register/unregister may invoke probe/remove synchronously: use two locks. */
+static DEFINE_MUTEX(dram_ctrl_lifecycle_lock);
+static DEFINE_MUTEX(dram_ctrl_lock);
+static struct proc_dir_entry *dram_proc_parent;
+static struct mtk_dram_ctrl *dram_owner;
+static bool dram_driver_registered;
 
 void dram_ctl_update_dfrc_fps(int fps)
 {
 #ifdef MTK_K14_DRM_BOOST
 #ifdef MTK_QOS_SUPPORT
+	mutex_lock(&dram_ctrl_lock);
+	if (!dram_fallback_owned)
+		goto out;
+
 	if (fps == dfps || fps <= 0)
-		return;
+		goto out;
 
 	dfps = fps;
 
 #ifdef CONFIG_MEDIATEK_DRAMC
 	if (ddr_lp5_now == -1 && ddr_lp5_hfr_now == -1)
-		return;
+		goto out;
 
 	if (mtk_dramc_get_ddr_type() != TYPE_LPDDR5)
-		return;
+		goto out;
 
 	if (ddr_lp5_now != -1 && dfps <= hfr_fps)
 		mtk_pm_qos_update_request(&emi_request_lp5, ddr_lp5_now);
@@ -102,6 +113,8 @@ void dram_ctl_update_dfrc_fps(int fps)
 		mtk_pm_qos_update_request(&emi_request_lp5_hfr, -1);
 #endif
 
+out:
+	mutex_unlock(&dram_ctrl_lock);
 #endif
 
 #endif
@@ -133,10 +146,10 @@ static ssize_t ddr_ctrl_proc_write(struct file *filp, const char *ubuf,
 
 	if (dram_ctrl->qos_ctrl) {
 		if ((val > -1) && (val < dram_ctrl->num_perf))
-			mtk_pm_qos_update_request(&ddr_request,
+			mtk_pm_qos_update_request(&dram_ctrl->ddr_request,
 				dram_ctrl->perfs[val]);
 		else
-			mtk_pm_qos_update_request(&ddr_request,
+			mtk_pm_qos_update_request(&dram_ctrl->ddr_request,
 				MTK_PM_QOS_DDR_OPP_DEFAULT_VALUE);
 	} else {
 		if ((val > -1) && (val < dram_ctrl->num_perf))
@@ -148,7 +161,7 @@ static ssize_t ddr_ctrl_proc_write(struct file *filp, const char *ubuf,
 				dram_ctrl->dev, 0);
 	}
 
-	dram_ctrl->curr_opp = val;
+	WRITE_ONCE(dram_ctrl->curr_opp, val);
 
 	return cnt;
 }
@@ -157,7 +170,7 @@ static int ddr_ctrl_proc_show(struct seq_file *m, void *v)
 {
 	struct mtk_dram_ctrl *dram_ctrl = m->private;
 
-	seq_printf(m, "%d\n", dram_ctrl->curr_opp);
+	seq_printf(m, "%d\n", READ_ONCE(dram_ctrl->curr_opp));
 
 	return 0;
 }
@@ -182,10 +195,28 @@ static int mtk_dram_ctrl_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *node = pdev->dev.of_node;
 	int i;
+	int ret;
+
+	mutex_lock(&dram_ctrl_lock);
+	if (!dram_proc_parent) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	/* The legacy ABI has one dram_ctrl directory, not one per device. */
+	if (dram_owner
+#ifdef MTK_K14_DRM_BOOST
+		|| dram_fallback_owned
+#endif
+	) {
+		ret = -EBUSY;
+		goto unlock;
+	}
 
 	dram_ctrl = devm_kzalloc(dev, sizeof(*dram_ctrl), GFP_KERNEL);
-	if (!dram_ctrl)
-		return -ENOMEM;
+	if (!dram_ctrl) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
 
 	dram_ctrl->num_perf = of_count_phandle_with_args(node,
 		   "required-opps", NULL);
@@ -195,8 +226,10 @@ static int mtk_dram_ctrl_probe(struct platform_device *pdev)
 			 dram_ctrl->num_perf * sizeof(int),
 			GFP_KERNEL);
 
-		if (!dram_ctrl->perfs)
-			return -ENOMEM;
+		if (!dram_ctrl->perfs) {
+			ret = -ENOMEM;
+			goto unlock;
+		}
 
 		for (i = 0; i < dram_ctrl->num_perf; i++) {
 			dram_ctrl->perfs[i] =
@@ -206,33 +239,66 @@ static int mtk_dram_ctrl_probe(struct platform_device *pdev)
 		dram_ctrl->num_perf = 0;
 
 	if (of_device_is_compatible(node, "mediatek,dram-qosctrl")) {
-		mtk_pm_qos_add_request(&ddr_request, MTK_PM_QOS_DDR_OPP,
+		mtk_pm_qos_add_request(&dram_ctrl->ddr_request,
+			MTK_PM_QOS_DDR_OPP,
 			MTK_PM_QOS_DDR_OPP_DEFAULT_VALUE);
 		dram_ctrl->qos_ctrl = 1;
 	}
 
 	dram_ctrl->curr_opp = dram_ctrl->num_perf;
 	dram_ctrl->dev = dev;
-	platform_set_drvdata(pdev, dram_ctrl);
+	dram_owner = dram_ctrl;
 
 	dram_ctrl->proc_dir = proc_mkdir("dram_ctrl", dram_proc_parent);
 	if (!dram_ctrl->proc_dir) {
 		pr_debug("drams_dir not create success\n");
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto remove_proc;
 	}
 
-	proc_create_data("ddr", 0644,
-		dram_ctrl->proc_dir, &ddr_ctrl_proc_fops, dram_ctrl);
+	if (!proc_create_data("ddr", 0644, dram_ctrl->proc_dir,
+			&ddr_ctrl_proc_fops, dram_ctrl)) {
+		ret = -ENOMEM;
+		goto remove_proc;
+	}
 
-#ifdef MTK_K14_DRM_BOOST
-	qos_has_dts_support = 1;
-#endif
-
+	platform_set_drvdata(pdev, dram_ctrl);
+	mutex_unlock(&dram_ctrl_lock);
 	return 0;
+
+remove_proc:
+	/*
+	 * DTS callbacks use device state, not dram_ctrl_lock. Keep the owner
+	 * serialized until rundown completes so fallback cannot miss a probe
+	 * that is still unwinding.
+	 */
+	proc_remove(dram_ctrl->proc_dir);
+	if (dram_ctrl->qos_ctrl)
+		mtk_pm_qos_remove_request(&dram_ctrl->ddr_request);
+	dram_owner = NULL;
+unlock:
+	mutex_unlock(&dram_ctrl_lock);
+	return ret;
 }
 
 static int mtk_dram_ctrl_remove(struct platform_device *pdev)
 {
+	struct mtk_dram_ctrl *dram_ctrl = platform_get_drvdata(pdev);
+
+	if (!dram_ctrl)
+		return 0;
+
+	mutex_lock(&dram_ctrl_lock);
+	/* Drain open/read/write/release before QoS or devm state can disappear. */
+	proc_remove(dram_ctrl->proc_dir);
+	if (dram_ctrl->qos_ctrl)
+		mtk_pm_qos_remove_request(&dram_ctrl->ddr_request);
+	else
+		dev_pm_genpd_set_performance_state(dram_ctrl->dev, 0);
+
+	dram_owner = NULL;
+	platform_set_drvdata(pdev, NULL);
+	mutex_unlock(&dram_ctrl_lock);
 	return 0;
 }
 
@@ -284,6 +350,7 @@ static ssize_t perfmgr_ddr_lp5_hfr_proc_write(struct file *filp,
 		return -1;
 	}
 
+	mutex_lock(&dram_ctrl_lock);
 	ddr_lp5_hfr_now = val;
 
 #ifdef CONFIG_MEDIATEK_DRAMC
@@ -291,13 +358,14 @@ static ssize_t perfmgr_ddr_lp5_hfr_proc_write(struct file *filp,
 		&& dfps > hfr_fps)
 		mtk_pm_qos_update_request(&emi_request_lp5_hfr, val);
 #endif
+	mutex_unlock(&dram_ctrl_lock);
 
 	return cnt;
 }
 
 static int perfmgr_ddr_lp5_hfr_proc_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "%d\n", ddr_lp5_hfr_now);
+	seq_printf(m, "%d\n", READ_ONCE(ddr_lp5_hfr_now));
 	return 0;
 }
 PROC_FOPS_RW(ddr_lp5_hfr);
@@ -328,6 +396,7 @@ static ssize_t perfmgr_ddr_lp5_proc_write(struct file *filp, const char *ubuf,
 		return -1;
 	}
 
+	mutex_lock(&dram_ctrl_lock);
 	ddr_lp5_now = val;
 
 #ifdef CONFIG_MEDIATEK_DRAMC
@@ -335,13 +404,14 @@ static ssize_t perfmgr_ddr_lp5_proc_write(struct file *filp, const char *ubuf,
 		&& dfps <= hfr_fps)
 		mtk_pm_qos_update_request(&emi_request_lp5, val);
 #endif
+	mutex_unlock(&dram_ctrl_lock);
 
 	return cnt;
 }
 
 static int perfmgr_ddr_lp5_proc_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "%d\n", ddr_lp5_now);
+	seq_printf(m, "%d\n", READ_ONCE(ddr_lp5_now));
 	return 0;
 }
 PROC_FOPS_RW(ddr_lp5);
@@ -372,16 +442,18 @@ static ssize_t perfmgr_ddr_proc_write(struct file *filp, const char *ubuf,
 		return -1;
 	}
 
+	mutex_lock(&dram_ctrl_lock);
 	mtk_pm_qos_update_request(&emi_request, val);
 
 	ddr_now = val;
+	mutex_unlock(&dram_ctrl_lock);
 
 	return cnt;
 }
 
 static int perfmgr_ddr_proc_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "%d\n", ddr_now);
+	seq_printf(m, "%d\n", READ_ONCE(ddr_now));
 	return 0;
 }
 PROC_FOPS_RW(ddr);
@@ -439,7 +511,30 @@ static int perfmgr_dram_proc_show(struct seq_file *m, void *v)
 }
 PROC_FOPS_RO(dram);
 
-int dram_ctrl_init_with_no_dts_support(struct proc_dir_entry *parent)
+static void dram_ctrl_exit_with_no_dts_support(void)
+{
+	/* The owner stays reserved until all proc callbacks have drained. */
+	proc_remove(dram_fallback_dir);
+	dram_fallback_dir = NULL;
+
+	mutex_lock(&dram_ctrl_lock);
+	if (dram_fallback_owned) {
+#ifdef MTK_QOS_SUPPORT
+		/* Serialize against the non-proc DFRC callback as well. */
+		mtk_pm_qos_remove_request(&emi_request_lp5_hfr);
+		mtk_pm_qos_remove_request(&emi_request_lp5);
+		mtk_pm_qos_remove_request(&emi_request);
+#endif
+#ifdef VCORE_DVFS_OPP_SUPPORT
+		if (vcore_now != -1)
+			vcorefs_request_dvfs_opp(KIR_PERF, -1);
+#endif
+		dram_fallback_owned = false;
+	}
+	mutex_unlock(&dram_ctrl_lock);
+}
+
+static int dram_ctrl_init_with_no_dts_support(struct proc_dir_entry *parent)
 {
 	int ret = 0;
 	size_t i;
@@ -447,7 +542,6 @@ int dram_ctrl_init_with_no_dts_support(struct proc_dir_entry *parent)
 	char owner[20] = "dram_ctrl_lp5";
 	char owner_hfr[20] = "dram_ctrl_lp5_hfr";
 #endif
-	struct proc_dir_entry *drams_dir;
 
 	struct pentry {
 		const char *name;
@@ -467,46 +561,36 @@ int dram_ctrl_init_with_no_dts_support(struct proc_dir_entry *parent)
 	};
 
 	pr_debug("init dram driver start\n");
-	drams_dir = proc_mkdir("dram_ctrl", parent);
-	if (!drams_dir) {
-		pr_debug("drams_dir not create success\n");
-		return -ENOMEM;
+	mutex_lock(&dram_ctrl_lock);
+	if (!parent) {
+		ret = -EINVAL;
+		goto unlock;
 	}
-
-	/* create procfs */
-	for (i = 0; i < ARRAY_SIZE(entries); i++) {
-		if (!proc_create(entries[i].name, 0644,
-					drams_dir, entries[i].fops)) {
-			pr_debug("%s(), create /dram_ctrl%s failed\n",
-					__func__, entries[i].name);
-			ret = -EINVAL;
-			goto out;
-		}
+	/* A probe may have completed since platform_driver_register returned. */
+	if (dram_owner)
+		goto unlock;
+	if (dram_fallback_owned) {
+		ret = -EBUSY;
+		goto unlock;
 	}
 
 #ifdef MTK_QOS_SUPPORT
-	/* QoS Method */
+	/* Own and initialize every request before publishing any proc file. */
 	hfr_fps = 66;
+	dfps = 0;
 	ddr_now = -1;
 	ddr_lp5_now = -1;
 	ddr_lp5_hfr_now = -1;
-	if (!mtk_pm_qos_request_active(&emi_request) ||
-		!mtk_pm_qos_request_active(&emi_request_lp5) ||
-		!mtk_pm_qos_request_active(&emi_request_lp5_hfr)) {
-		pr_debug("hh: emi pm_qos_add_request\n");
-		mtk_pm_qos_add_request(&emi_request, MTK_PM_QOS_DDR_OPP,
-				MTK_PM_QOS_DDR_OPP_DEFAULT_VALUE);
-		mtk_pm_qos_add_request(&emi_request_lp5, MTK_PM_QOS_DDR_OPP,
-				MTK_PM_QOS_DDR_OPP_DEFAULT_VALUE);
-		strncpy(emi_request_lp5.owner, owner,
-			sizeof(emi_request_lp5.owner) - 1);
-		mtk_pm_qos_add_request(&emi_request_lp5_hfr, MTK_PM_QOS_DDR_OPP,
-				MTK_PM_QOS_DDR_OPP_DEFAULT_VALUE);
-		strncpy(emi_request_lp5_hfr.owner, owner_hfr,
-			sizeof(emi_request_lp5_hfr.owner) - 1);
-	} else {
-		pr_debug("hh: emi pm_qos already request\n");
-	}
+	mtk_pm_qos_add_request(&emi_request, MTK_PM_QOS_DDR_OPP,
+			MTK_PM_QOS_DDR_OPP_DEFAULT_VALUE);
+	mtk_pm_qos_add_request(&emi_request_lp5, MTK_PM_QOS_DDR_OPP,
+			MTK_PM_QOS_DDR_OPP_DEFAULT_VALUE);
+	strncpy(emi_request_lp5.owner, owner,
+		sizeof(emi_request_lp5.owner) - 1);
+	mtk_pm_qos_add_request(&emi_request_lp5_hfr, MTK_PM_QOS_DDR_OPP,
+			MTK_PM_QOS_DDR_OPP_DEFAULT_VALUE);
+	strncpy(emi_request_lp5_hfr.owner, owner_hfr,
+		sizeof(emi_request_lp5_hfr.owner) - 1);
 	emi_opp = DDR_OPP_NUM - 1;
 #endif
 
@@ -519,8 +603,30 @@ int dram_ctrl_init_with_no_dts_support(struct proc_dir_entry *parent)
 #else
 	ddr_type = -1;
 #endif
+	dram_fallback_owned = true;
+	dram_fallback_dir = proc_mkdir("dram_ctrl", parent);
+	if (!dram_fallback_dir) {
+		ret = -ENOMEM;
+		goto remove_proc;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(entries); i++) {
+		if (!proc_create(entries[i].name, 0644,
+				dram_fallback_dir, entries[i].fops)) {
+			pr_debug("%s(), create /dram_ctrl/%s failed\n",
+				__func__, entries[i].name);
+			ret = -ENOMEM;
+			goto remove_proc;
+		}
+	}
 	pr_debug("init dram driver done\n");
-out:
+unlock:
+	mutex_unlock(&dram_ctrl_lock);
+	return ret;
+
+remove_proc:
+	mutex_unlock(&dram_ctrl_lock);
+	dram_ctrl_exit_with_no_dts_support();
 	return ret;
 }
 #endif
@@ -529,20 +635,57 @@ int dram_ctrl_init(struct proc_dir_entry *parent)
 {
 	int ret = 0;
 
+	if (!parent)
+		return -EINVAL;
+
+	mutex_lock(&dram_ctrl_lifecycle_lock);
+	if (dram_driver_registered) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	mutex_lock(&dram_ctrl_lock);
 	dram_proc_parent = parent;
+	mutex_unlock(&dram_ctrl_lock);
 	ret = platform_driver_register(&mtk_dram_ctrl_driver);
+	if (ret)
+		goto clear_parent;
+	dram_driver_registered = true;
 
 #ifdef MTK_K14_DRM_BOOST
-	if (!qos_has_dts_support)
-		dram_ctrl_init_with_no_dts_support(parent);
+	ret = dram_ctrl_init_with_no_dts_support(parent);
+	if (ret) {
+		platform_driver_unregister(&mtk_dram_ctrl_driver);
+		dram_driver_registered = false;
+		goto clear_parent;
+	}
 #endif
 
+	goto unlock;
+
+clear_parent:
+	/* No registered callbacks can retain the caller's failed proc parent. */
+	mutex_lock(&dram_ctrl_lock);
+	dram_proc_parent = NULL;
+	mutex_unlock(&dram_ctrl_lock);
+unlock:
+	mutex_unlock(&dram_ctrl_lifecycle_lock);
 	return ret;
 }
 
 void dram_ctrl_exit(void)
 {
-	platform_driver_unregister(&mtk_dram_ctrl_driver);
+	mutex_lock(&dram_ctrl_lifecycle_lock);
+	if (dram_driver_registered) {
+		platform_driver_unregister(&mtk_dram_ctrl_driver);
+		dram_driver_registered = false;
+	}
+#ifdef MTK_K14_DRM_BOOST
+	dram_ctrl_exit_with_no_dts_support();
+#endif
+	mutex_lock(&dram_ctrl_lock);
+	dram_proc_parent = NULL;
+	mutex_unlock(&dram_ctrl_lock);
+	mutex_unlock(&dram_ctrl_lifecycle_lock);
 }
 
 
