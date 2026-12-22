@@ -25,12 +25,18 @@ struct sugov_tunables {
 	unsigned int		down_rate_limit_us;
 };
 
+struct sugov_ext;
+
 struct sugov_policy {
 	struct cpufreq_policy	*policy;
 
 	struct sugov_tunables	*tunables;
 	struct list_head	tunables_hook;
-	struct list_head	sugov_ext_node;
+	struct sugov_ext	*ext;
+	unsigned int		ext_up_rate_limit_us;
+	unsigned int		ext_down_rate_limit_us;
+	bool			ext_up_set;
+	bool			ext_down_set;
 
 	raw_spinlock_t		update_lock;	/* For shared policies */
 	u64			last_freq_update_time;
@@ -78,15 +84,23 @@ static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
 
 static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
 {
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	/*
 	 * Cast rate_limit_us before multiplication to force 64-bit arithmetic.
 	 * Otherwise, on 32-bit platforms, both operands are converted to
 	 * 32-bit unsigned long and the multiplication may overflow.
 	 */
 	sg_policy->up_rate_delay_ns =
-		(s64)sg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
+		(s64)(sg_policy->ext_up_set ? sg_policy->ext_up_rate_limit_us :
+		      sg_policy->tunables->up_rate_limit_us) * NSEC_PER_USEC;
 	sg_policy->down_rate_delay_ns =
-		(s64)sg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
+		(s64)(sg_policy->ext_down_set ? sg_policy->ext_down_rate_limit_us :
+		      sg_policy->tunables->down_rate_limit_us) * NSEC_PER_USEC;
+	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
+					 sg_policy->down_rate_delay_ns);
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 }
 
 static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
@@ -704,65 +718,51 @@ static void sugov_irq_work(struct irq_work *irq_work)
 static struct sugov_tunables *global_tunables;
 static DEFINE_MUTEX(global_tunables_lock);
 
-static LIST_HEAD(sugov_ext_policies);
-static DEFINE_MUTEX(sugov_ext_lock);
-static struct kobject *sugov_ext_kobj;
-static unsigned int sugov_ext_up_rate_limit_us = 1000;
-static unsigned int sugov_ext_down_rate_limit_us = 1000;
+struct sugov_ext {
+	struct kobject kobj;
+	struct sugov_policy *sg_policy;
+	struct kobj_attribute up_rate_limit_attr;
+	struct kobj_attribute down_rate_limit_attr;
+};
 
 static inline struct sugov_tunables *to_sugov_tunables(struct gov_attr_set *attr_set)
 {
 	return container_of(attr_set, struct sugov_tunables, attr_set);
 }
 
-static DEFINE_MUTEX(min_rate_lock);
-
-static void update_min_rate_limit_ns(struct sugov_policy *sg_policy)
-{
-	mutex_lock(&min_rate_lock);
-	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
-					   sg_policy->down_rate_delay_ns);
-	mutex_unlock(&min_rate_lock);
-}
-
-static void sugov_ext_apply_locked(void)
-{
-	struct sugov_policy *sg_policy;
-
-	list_for_each_entry(sg_policy, &sugov_ext_policies, sugov_ext_node) {
-		unsigned long flags;
-
-		if (!sg_policy->tunables)
-			continue;
-		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
-		sg_policy->tunables->up_rate_limit_us =
-			sugov_ext_up_rate_limit_us;
-		sg_policy->tunables->down_rate_limit_us =
-			sugov_ext_down_rate_limit_us;
-		sugov_update_rate_limit_us(sg_policy);
-		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
-		update_min_rate_limit_ns(sg_policy);
-	}
-}
-
 static ssize_t sugov_ext_up_rate_limit_us_show(struct kobject *kobj,
 		struct kobj_attribute *attr, char *buf)
 {
-	return sprintf(buf, "%u\n", sugov_ext_up_rate_limit_us);
+	struct sugov_ext *ext = container_of(kobj, struct sugov_ext, kobj);
+	struct sugov_policy *sg_policy = ext->sg_policy;
+	unsigned int value;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+	value = sg_policy->ext_up_set ? sg_policy->ext_up_rate_limit_us :
+		sg_policy->tunables->up_rate_limit_us;
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+	return sprintf(buf, "%u\n", value);
 }
 
 static ssize_t sugov_ext_up_rate_limit_us_store(struct kobject *kobj,
 		struct kobj_attribute *attr, const char *buf, size_t count)
 {
+	struct sugov_ext *ext = container_of(kobj, struct sugov_ext, kobj);
+	struct sugov_policy *sg_policy = ext->sg_policy;
 	unsigned int rate_limit_us;
+	unsigned long flags;
 
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	mutex_lock(&sugov_ext_lock);
-	sugov_ext_up_rate_limit_us = rate_limit_us;
-	sugov_ext_apply_locked();
-	mutex_unlock(&sugov_ext_lock);
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+	sg_policy->ext_up_rate_limit_us = rate_limit_us;
+	sg_policy->ext_up_set = true;
+	sg_policy->up_rate_delay_ns = (s64)rate_limit_us * NSEC_PER_USEC;
+	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
+					 sg_policy->down_rate_delay_ns);
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 
 	return count;
 }
@@ -770,84 +770,111 @@ static ssize_t sugov_ext_up_rate_limit_us_store(struct kobject *kobj,
 static ssize_t sugov_ext_down_rate_limit_us_show(struct kobject *kobj,
 		struct kobj_attribute *attr, char *buf)
 {
-	return sprintf(buf, "%u\n", sugov_ext_down_rate_limit_us);
+	struct sugov_ext *ext = container_of(kobj, struct sugov_ext, kobj);
+	struct sugov_policy *sg_policy = ext->sg_policy;
+	unsigned int value;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+	value = sg_policy->ext_down_set ? sg_policy->ext_down_rate_limit_us :
+		sg_policy->tunables->down_rate_limit_us;
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+	return sprintf(buf, "%u\n", value);
 }
 
 static ssize_t sugov_ext_down_rate_limit_us_store(struct kobject *kobj,
 		struct kobj_attribute *attr, const char *buf, size_t count)
 {
+	struct sugov_ext *ext = container_of(kobj, struct sugov_ext, kobj);
+	struct sugov_policy *sg_policy = ext->sg_policy;
 	unsigned int rate_limit_us;
+	unsigned long flags;
 
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	mutex_lock(&sugov_ext_lock);
-	sugov_ext_down_rate_limit_us = rate_limit_us;
-	sugov_ext_apply_locked();
-	mutex_unlock(&sugov_ext_lock);
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+	sg_policy->ext_down_rate_limit_us = rate_limit_us;
+	sg_policy->ext_down_set = true;
+	sg_policy->down_rate_delay_ns = (s64)rate_limit_us * NSEC_PER_USEC;
+	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
+					 sg_policy->down_rate_delay_ns);
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 
 	return count;
 }
 
-static struct kobj_attribute sugov_ext_up_rate_limit_attr =
-	__ATTR(up_rate_limit_us, 0644, sugov_ext_up_rate_limit_us_show,
-	       sugov_ext_up_rate_limit_us_store);
-static struct kobj_attribute sugov_ext_down_rate_limit_attr =
-	__ATTR(down_rate_limit_us, 0644, sugov_ext_down_rate_limit_us_show,
-	       sugov_ext_down_rate_limit_us_store);
+static void sugov_ext_release(struct kobject *kobj)
+{
+	struct sugov_ext *ext = container_of(kobj, struct sugov_ext, kobj);
+
+	kfree(ext);
+}
+
+static struct kobj_type sugov_ext_ktype = {
+	.sysfs_ops = &kobj_sysfs_ops,
+	.release = sugov_ext_release,
+};
 
 static int sugov_ext_register(struct sugov_policy *sg_policy,
 			      struct cpufreq_policy *policy)
 {
-	int ret = 0;
+	struct sugov_ext *ext;
+	int ret;
 
-	mutex_lock(&sugov_ext_lock);
-	if (!sugov_ext_kobj && policy->kobj.parent) {
-		sugov_ext_kobj = kobject_create_and_add("sugov_ext",
-							policy->kobj.parent);
-		if (sugov_ext_kobj) {
-			ret = sysfs_create_file(sugov_ext_kobj,
-					&sugov_ext_up_rate_limit_attr.attr);
-			if (!ret)
-				ret = sysfs_create_file(sugov_ext_kobj,
-					&sugov_ext_down_rate_limit_attr.attr);
-			if (ret) {
-				sysfs_remove_file(sugov_ext_kobj,
-					&sugov_ext_up_rate_limit_attr.attr);
-				kobject_put(sugov_ext_kobj);
-				sugov_ext_kobj = NULL;
-			}
-		} else {
-			ret = -ENOMEM;
-		}
-	}
-	if (sg_policy->tunables) {
-		sg_policy->tunables->up_rate_limit_us =
-			sugov_ext_up_rate_limit_us;
-		sg_policy->tunables->down_rate_limit_us =
-			sugov_ext_down_rate_limit_us;
-	}
-	list_add_tail(&sg_policy->sugov_ext_node, &sugov_ext_policies);
-	mutex_unlock(&sugov_ext_lock);
+	sg_policy->ext_up_rate_limit_us = sg_policy->tunables->up_rate_limit_us;
+	sg_policy->ext_down_rate_limit_us = sg_policy->tunables->down_rate_limit_us;
+	sg_policy->ext_up_set = false;
+	sg_policy->ext_down_set = false;
+	sugov_update_rate_limit_us(sg_policy);
 
+	ext = kzalloc(sizeof(*ext), GFP_KERNEL);
+	if (!ext)
+		return -ENOMEM;
+	ext->sg_policy = sg_policy;
+	ext->up_rate_limit_attr = (struct kobj_attribute)
+		__ATTR(up_rate_limit_us, 0644, sugov_ext_up_rate_limit_us_show,
+		       sugov_ext_up_rate_limit_us_store);
+	ext->down_rate_limit_attr = (struct kobj_attribute)
+		__ATTR(down_rate_limit_us, 0644, sugov_ext_down_rate_limit_us_show,
+		       sugov_ext_down_rate_limit_us_store);
+	kobject_init(&ext->kobj, &sugov_ext_ktype);
+	ret = kobject_add(&ext->kobj, &policy->kobj, "sugov_ext");
+	if (ret) {
+		kobject_put(&ext->kobj);
+		return ret;
+	}
+	sg_policy->ext = ext;
+	ret = sysfs_create_file(&ext->kobj, &ext->up_rate_limit_attr.attr);
 	if (ret)
-		pr_warn("failed to create sugov_ext sysfs: %d\n", ret);
+		goto err_remove;
+	ret = sysfs_create_file(&ext->kobj, &ext->down_rate_limit_attr.attr);
+	if (ret) {
+		sysfs_remove_file(&ext->kobj, &ext->up_rate_limit_attr.attr);
+		goto err_remove;
+	}
+
+	return 0;
+
+err_remove:
+	sg_policy->ext = NULL;
+	kobject_del(&ext->kobj);
+	kobject_put(&ext->kobj);
 	return ret;
 }
 
 static void sugov_ext_unregister(struct sugov_policy *sg_policy)
 {
-	mutex_lock(&sugov_ext_lock);
-	list_del_init(&sg_policy->sugov_ext_node);
-	if (list_empty(&sugov_ext_policies) && sugov_ext_kobj) {
-		sysfs_remove_file(sugov_ext_kobj,
-				  &sugov_ext_up_rate_limit_attr.attr);
-		sysfs_remove_file(sugov_ext_kobj,
-				  &sugov_ext_down_rate_limit_attr.attr);
-		kobject_put(sugov_ext_kobj);
-		sugov_ext_kobj = NULL;
-	}
-	mutex_unlock(&sugov_ext_lock);
+	struct sugov_ext *ext = sg_policy->ext;
+
+	if (!ext)
+		return;
+	sg_policy->ext = NULL;
+	sysfs_remove_file(&ext->kobj, &ext->up_rate_limit_attr.attr);
+	sysfs_remove_file(&ext->kobj, &ext->down_rate_limit_attr.attr);
+	ext->sg_policy = NULL;
+	kobject_del(&ext->kobj);
+	kobject_put(&ext->kobj);
 }
 
 static ssize_t up_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
@@ -878,7 +905,6 @@ static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
 		sugov_update_rate_limit_us(sg_policy);
-		update_min_rate_limit_ns(sg_policy);
 	}
 
 	return count;
@@ -898,7 +924,6 @@ static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
 		sugov_update_rate_limit_us(sg_policy);
-		update_min_rate_limit_ns(sg_policy);
 	}
 
 	return count;
@@ -1086,7 +1111,10 @@ static int sugov_init(struct cpufreq_policy *policy)
 		goto fail;
 
 out:
-	sugov_ext_register(sg_policy, policy);
+	ret = sugov_ext_register(sg_policy, policy);
+	if (ret)
+		pr_warn("policy%u: sugov_ext registration failed: %d\n",
+			policy->cpu, ret);
 	mutex_unlock(&global_tunables_lock);
 	return 0;
 
@@ -1137,7 +1165,6 @@ static int sugov_start(struct cpufreq_policy *policy)
 	unsigned int cpu;
 
 	sugov_update_rate_limit_us(sg_policy);
-	update_min_rate_limit_ns(sg_policy);
 	sg_policy->last_freq_update_time	= 0;
 	sg_policy->next_freq			= 0;
 	sg_policy->work_in_progress		= false;

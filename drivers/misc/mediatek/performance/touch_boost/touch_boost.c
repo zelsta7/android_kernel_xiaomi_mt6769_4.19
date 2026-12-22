@@ -25,13 +25,18 @@
 #include <linux/workqueue.h>
 #include <linux/ktime.h>
 #include <linux/timekeeping.h>
+#include <linux/math64.h>
 
 #include "mtk_perfmgr_internal.h"
 
 #define CLUSTER_MAX		10
 #define TOUCH_TIMEOUT_MS	100
+#define TOUCH_DEFAULT_OPP	2
+#define TOUCH_OPP_MAX		15
 #define BOOST_DURATION_MIN	10
 #define BOOST_DURATION_MAX	2000
+#define ACTIVE_TIME_DEFAULT_US	100000
+#define ACTIVE_TIME_MAX_US	1000000
 #define TOUCH_UP		0
 #define TOUCH_DOWN		1
 
@@ -52,6 +57,8 @@ static int enable = 1;
 static int boost_up;
 static int boost_down = 1;
 static int force_stop_boost;
+static int touch_boost_opp = TOUCH_DEFAULT_OPP;
+static int active_time = ACTIVE_TIME_DEFAULT_US;
 static unsigned int boost_duration = TOUCH_TIMEOUT_MS;
 static bool boost_active;
 static ktime_t boost_deadline;
@@ -83,6 +90,33 @@ static int tb_cmp_uint_desc(const void *a, const void *b)
 	if (va > vb)
 		return -1;
 	return 0;
+}
+
+static int tb_clamp_opp(int opp, int cluster)
+{
+	int count;
+
+	if (cluster < 0 || cluster >= policy_num)
+		return -1;
+	count = opp_count[cluster];
+	if (count <= 0)
+		return -1;
+	if (opp < 0)
+		opp = 0;
+	if (opp >= count)
+		opp = count - 1;
+	return opp;
+}
+
+static char *tb_next_token(char **cursor)
+{
+	char *tok;
+
+	while ((tok = strsep(cursor, " \t\r\n")) != NULL) {
+		if (*tok)
+			return tok;
+	}
+	return NULL;
 }
 
 static void tb_release_locked(void)
@@ -125,7 +159,7 @@ static void touch_boost_work_fn(struct work_struct *work)
 	for (i = 0; i < policy_num; i++) {
 		unsigned int freq = 0;
 
-		if (i < 3 && boost_opp_cluster[i] >= 0 &&
+		if (boost_opp_cluster[i] >= 0 &&
 		    boost_opp_cluster[i] < opp_count[i])
 			freq = opp_table[i][boost_opp_cluster[i]];
 
@@ -232,15 +266,8 @@ static int perfmgr_enable_proc_show(struct seq_file *m, void *v)
 	return 0;
 }
 
-static ssize_t perfmgr_enable_proc_write(struct file *file,
-		const char __user *ubuf, size_t cnt, loff_t *pos)
+static void tb_set_enable(int value)
 {
-	int value;
-	int ret = tb_copy_int(ubuf, cnt, &value);
-
-	if (ret)
-		return ret;
-
 	mutex_lock(&boost_lock);
 	WRITE_ONCE(enable, value);
 	if (!value) {
@@ -249,7 +276,17 @@ static ssize_t perfmgr_enable_proc_write(struct file *file,
 		tb_release_locked();
 	}
 	mutex_unlock(&boost_lock);
+}
 
+static ssize_t perfmgr_enable_proc_write(struct file *file,
+		const char __user *ubuf, size_t cnt, loff_t *pos)
+{
+	int value;
+	int ret = tb_copy_int(ubuf, cnt, &value);
+
+	if (ret)
+		return ret;
+	tb_set_enable(value);
 	return cnt;
 }
 
@@ -341,10 +378,12 @@ static ssize_t perfmgr_force_stop_boost_proc_write(struct file *file,
 
 static int tb_show_opp(int cluster, struct seq_file *m)
 {
+	mutex_lock(&boost_lock);
 	if (cluster >= policy_num)
 		seq_puts(m, "-1\n");
 	else
 		seq_printf(m, "%d\n", boost_opp_cluster[cluster]);
+	mutex_unlock(&boost_lock);
 	return 0;
 }
 
@@ -355,12 +394,14 @@ static ssize_t tb_write_opp(int cluster, const char __user *ubuf, size_t cnt)
 
 	if (ret)
 		return ret;
+	mutex_lock(&boost_lock);
 	if (cluster < policy_num && opp_count[cluster] > 0) {
 		if (value >= 0 && value < opp_count[cluster])
 			boost_opp_cluster[cluster] = value;
 		else
 			boost_opp_cluster[cluster] = opp_count[cluster] - 1;
 	}
+	mutex_unlock(&boost_lock);
 	return cnt;
 }
 
@@ -406,6 +447,150 @@ PROC_FOPS_RW(force_stop_boost);
 PROC_FOPS_RW(boost_up);
 PROC_FOPS_RW(boost_down);
 
+static int tb_set_duration(long long value)
+{
+	long long ms;
+
+	if (value < 0)
+		return -EINVAL;
+	ms = div_s64(value, NSEC_PER_MSEC);
+	if (ms < BOOST_DURATION_MIN)
+		ms = BOOST_DURATION_MIN;
+	if (ms > BOOST_DURATION_MAX)
+		ms = BOOST_DURATION_MAX;
+	WRITE_ONCE(boost_duration, (unsigned int)ms);
+	return 0;
+}
+
+static int perfmgr_usrtch_proc_show(struct seq_file *m, void *v)
+{
+	int i;
+
+	mutex_lock(&boost_lock);
+	seq_puts(m, "-----------------------------------------------------\n");
+	seq_printf(m, "enable:\t%d\n", READ_ONCE(enable));
+	seq_printf(m, "touch_opp:\t%d\n", touch_boost_opp);
+	for (i = 0; i < policy_num; i++)
+		seq_printf(m, "cluster_opp[%d]:\t%d\n", i,
+			   boost_opp_cluster[i]);
+	seq_printf(m, "duration(ns):\t%llu\n",
+		   (unsigned long long)boost_duration * 1000000ULL);
+	seq_printf(m, "active_time(us):\t%d\n", active_time);
+	seq_puts(m, "-----------------------------------------------------\n");
+	mutex_unlock(&boost_lock);
+	return 0;
+}
+
+static ssize_t perfmgr_usrtch_proc_write(struct file *file,
+		const char __user *ubuf, size_t cnt, loff_t *pos)
+{
+	char *buf, *cursor, *tok, *p;
+	int val, id, opp, i;
+	long long duration;
+	int ret = 0;
+
+	buf = perfmgr_copy_from_user_for_proc(ubuf, cnt);
+	if (!buf)
+		return -EINVAL;
+
+	for (p = buf; *p; p++) {
+		if (*p == '^')
+			*p = ' ';
+	}
+	if (!*strim(buf)) {
+		free_page((unsigned long)buf);
+		return -EINVAL;
+	}
+	cursor = buf;
+	while ((tok = tb_next_token(&cursor)) != NULL) {
+		if (!strcmp(tok, "enable")) {
+			char *arg = tb_next_token(&cursor);
+
+			if (!arg || kstrtoint(arg, 10, &val)) {
+				ret = -EINVAL;
+				break;
+			}
+			tb_set_enable(val ? 1 : 0);
+		} else if (!strcmp(tok, "touch_opp")) {
+			char *arg = tb_next_token(&cursor);
+
+			if (!arg || kstrtoint(arg, 10, &val)) {
+				ret = -EINVAL;
+				break;
+			}
+			if (val >= 0 && val <= TOUCH_OPP_MAX) {
+				mutex_lock(&boost_lock);
+				touch_boost_opp = val;
+				for (i = 0; i < policy_num; i++)
+					boost_opp_cluster[i] =
+						tb_clamp_opp(val, i);
+				mutex_unlock(&boost_lock);
+			} else {
+				ret = -EINVAL;
+				break;
+			}
+		} else if (!strcmp(tok, "cluster_opp")) {
+			char *arg1 = tb_next_token(&cursor);
+			char *arg2 = arg1 ? tb_next_token(&cursor) : NULL;
+
+			if (!arg1 || !arg2 ||
+			    kstrtoint(arg1, 10, &id) ||
+			    kstrtoint(arg2, 10, &opp)) {
+				ret = -EINVAL;
+				break;
+			}
+			if (id >= 0 && id < policy_num &&
+			    opp >= -2 && opp <= TOUCH_OPP_MAX) {
+				mutex_lock(&boost_lock);
+				if (opp == -2)
+					boost_opp_cluster[id] = -1;
+				else if (opp == -1)
+					boost_opp_cluster[id] =
+						tb_clamp_opp(touch_boost_opp, id);
+				else
+					boost_opp_cluster[id] =
+						tb_clamp_opp(opp, id);
+				mutex_unlock(&boost_lock);
+			} else {
+				ret = -EINVAL;
+				break;
+			}
+		} else if (!strcmp(tok, "duration")) {
+			char *arg = tb_next_token(&cursor);
+
+			if (!arg || kstrtoll(arg, 10, &duration)) {
+				ret = -EINVAL;
+				break;
+			}
+			ret = tb_set_duration(duration);
+			if (ret)
+				break;
+		} else if (!strcmp(tok, "active_time")) {
+			char *arg = tb_next_token(&cursor);
+
+			if (!arg || kstrtoint(arg, 10, &val)) {
+				ret = -EINVAL;
+				break;
+			}
+			if (val < 0)
+				val = 0;
+			if (val > ACTIVE_TIME_MAX_US)
+				val = ACTIVE_TIME_MAX_US;
+			WRITE_ONCE(active_time, val);
+		} else {
+			ret = -EINVAL;
+			break;
+		}
+	}
+
+	free_page((unsigned long)buf);
+	if (ret)
+		return ret;
+	return cnt;
+}
+
+PROC_FOPS_RW(usrtch);
+
 static int __init tb_init_policies(void)
 {
 	struct cpufreq_policy *policy;
@@ -446,7 +631,9 @@ static int __init tb_init_policies(void)
 
 		opp_table[p] = table;
 		opp_count[p] = count;
-		boost_opp_cluster[p] = -1;
+		boost_opp_cluster[p] =
+			(count > TOUCH_DEFAULT_OPP) ?
+			TOUCH_DEFAULT_OPP : (count - 1);
 		p++;
 
 		next_cpu = cpumask_last(policy->related_cpus);
@@ -498,6 +685,20 @@ static int __init tb_init_policies(void)
 	return 0;
 }
 
+static int __init tb_init_usrtch(void)
+{
+	if (!perfmgr_tchbst_user_root) {
+		pr_info("create /proc/perfmgr/tchbst/user failed\n");
+		return -ENOMEM;
+	}
+
+	if (!proc_create("usrtch", 0664, perfmgr_tchbst_user_root,
+			 &perfmgr_usrtch_proc_fops))
+		pr_info("create /proc/perfmgr/tchbst/user/usrtch failed\n");
+
+	return 0;
+}
+
 static int __init touch_boost_init(void)
 {
 	struct proc_dir_entry *dir;
@@ -542,6 +743,10 @@ static int __init touch_boost_init(void)
 	ret = tb_init_policies();
 	if (ret)
 		pr_info("policy init failed: %d\n", ret);
+
+	ret = tb_init_usrtch();
+	if (ret)
+		pr_info("usrtch init failed: %d\n", ret);
 
 	ret = input_register_handler(&touch_input_handler);
 	if (ret)

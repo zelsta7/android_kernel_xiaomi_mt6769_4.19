@@ -269,6 +269,7 @@ static ssize_t mcdi_state_write(struct file *filp,
 	char *cmd_ptr = cmd_buf;
 	char *cmd_str = NULL;
 	char *param_str = NULL;
+	int i;
 
 	count = min(count, sizeof(cmd_buf) - 1);
 
@@ -276,6 +277,12 @@ static ssize_t mcdi_state_write(struct file *filp,
 		return -EFAULT;
 
 	cmd_buf[count] = '\0';
+
+	/* HAL writes "key^value"; accept caret as the separator too */
+	for (i = 0; i < count; i++) {
+		if (cmd_buf[i] == '^')
+			cmd_buf[i] = ' ';
+	}
 
 	cmd_str = strsep(&cmd_ptr, " ");
 

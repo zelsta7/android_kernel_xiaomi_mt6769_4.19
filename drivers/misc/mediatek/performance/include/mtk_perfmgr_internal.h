@@ -6,6 +6,12 @@
 #ifndef _MTK_PERFMGR_INTERNAL_H
 #define _MTK_PERFMGR_INTERNAL_H
 
+struct proc_dir_entry;
+
+extern struct proc_dir_entry *perfmgr_legacy_root;
+extern struct proc_dir_entry *perfmgr_cpu_ctrl_root;
+extern struct proc_dir_entry *perfmgr_tchbst_user_root;
+
 /* PROCFS */
 #define PROC_FOPS_RW(name) \
 static int perfmgr_ ## name ## _proc_open(\

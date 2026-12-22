@@ -395,7 +395,7 @@ int tscpu_max_temperature(void)
 void set_taklking_flag(bool flag)
 {
 	talking_flag = flag;
-	tscpu_printk("talking_flag=%d\n", talking_flag);
+	tscpu_dprintk("talking_flag=%d\n", talking_flag);
 }
 
 int mtk_gpufreq_register(struct mt_gpufreq_power_table_info *freqs, int num)
@@ -1639,7 +1639,7 @@ static int tscpu_thermal_suspend
 	int cnt = 0;
 	int temp = 0;
 #endif
-	tscpu_printk("%s, %d\n", __func__, talking_flag);
+	tscpu_dprintk("%s, %d\n", __func__, talking_flag);
 #if THERMAL_PERFORMANCE_PROFILE
 	struct timeval begin, end;
 	unsigned long val;
@@ -1742,7 +1742,7 @@ static int tscpu_thermal_resume(struct platform_device *dev)
 	int temp = 0;
 	int cnt = 0;
 #endif
-	tscpu_printk("%s, %d\n", __func__, talking_flag);
+	tscpu_dprintk("%s, %d\n", __func__, talking_flag);
 
 	g_is_temp_valid = 0;
 	g_tc_resume = 1; /* set "1", don't read temp during start resume */

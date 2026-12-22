@@ -14,6 +14,9 @@
 
 #define API_READY 0
 
+struct proc_dir_entry *perfmgr_legacy_root;
+struct proc_dir_entry *perfmgr_tchbst_user_root;
+
 static int perfmgr_probe(struct platform_device *dev)
 {
 	return 0;
@@ -63,6 +66,7 @@ static struct platform_driver perfmgr_driver = {
 static int __init init_perfmgr(void)
 {
 	struct proc_dir_entry *perfmgr_root = NULL;
+	struct proc_dir_entry *tchbst_root;
 	int ret = 0;
 
 	ret = platform_device_register(&perfmgr_device);
@@ -73,6 +77,13 @@ static int __init init_perfmgr(void)
 		return ret;
 
 	perfmgr_root = proc_mkdir("perfmgr", NULL);
+	if (perfmgr_root) {
+		perfmgr_legacy_root = proc_mkdir("legacy", perfmgr_root);
+		tchbst_root = proc_mkdir("tchbst", perfmgr_root);
+		if (tchbst_root)
+			perfmgr_tchbst_user_root =
+				proc_mkdir("user", tchbst_root);
+	}
 	pr_debug("MTK_TOUCH_BOOST function init_perfmgr_touch\n");
 
 	init_boostctrl(perfmgr_root);
