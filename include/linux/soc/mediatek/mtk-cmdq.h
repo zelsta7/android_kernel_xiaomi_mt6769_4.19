@@ -374,17 +374,29 @@ s32 cmdq_pkt_finalize_loop(struct cmdq_pkt *pkt);
  * @cb:		called at the end of done packet
  * @data:	this data will pass back to cb
  *
- * Return: 0 for success; else the error code is returned
+ * Return: nonnegative mailbox token on submission, negative on failure.
  *
  * Trigger CMDQ to asynchronously execute the CMDQ packet and call back
  * at the end of done packet. Note that this is an ASYNC function. When the
- * function returned, it may or may not be finished.
+ * function returned, it may or may not be finished. This raw API retains its
+ * legacy contract: a task allocation failure may invoke cb inline AND return
+ * a negative error. It does not protect callback-driven packet destruction
+ * against submission. Use flush_threaded for completion-owned cleanup and its
+ * negative-return/no-callback guarantee. With cb == NULL there is no completion
+ * notification or automatic cleanup: errors are logged and the caller must
+ * retain, stop/synchronize and destroy the packet. EXT retains wait-complete.
  */
 s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data);
 
 int cmdq_pkt_wait_complete(struct cmdq_pkt *pkt);
 
+/*
+ * Negative return: no completion callback, caller retains packet ownership.
+ * Nonnegative return: the completion callback, if supplied, owns cleanup;
+ * it may run before this function returns, but never while async submission
+ * accesses the packet. Early callback errors are returned without a callback.
+ */
 s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data);
 

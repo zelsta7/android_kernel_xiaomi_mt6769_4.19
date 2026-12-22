@@ -1046,6 +1046,8 @@ static int _mt_cpufreq_setup_freqs_table(struct cpufreq_policy *policy,
 	p = id_to_cpu_dvfs(_get_cpu_dvfs_id(policy->cpu));
 
 	ret = cpufreq_frequency_table_cpuinfo(policy, p->freq_tbl_for_cpufreq);
+	if (ret)
+		return ret;
 
 	if (!ret)
 		policy->freq_table = p->freq_tbl_for_cpufreq;
@@ -1193,6 +1195,7 @@ static int _mt_cpufreq_target(struct cpufreq_policy *policy,
 int cci_is_inited;
 #endif
 int turbo_is_inited;
+static bool cpufreq_opp_added[NR_MT_CPU_DVFS];
 static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 {
 	int ret = -EINVAL;
@@ -1236,6 +1239,8 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 
 		ret = _mt_cpufreq_setup_freqs_table(policy,
 				opp_tbl_info->opp_tbl, opp_tbl_info->size);
+		if (ret)
+			return ret;
 
 		policy->cpuinfo.max_freq = cpu_dvfs_get_max_freq(p);
 		policy->cpuinfo.min_freq = cpu_dvfs_get_min_freq(p);
@@ -1305,6 +1310,8 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 
 	if (dev_pm_opp_of_cpumask_add_table(policy->cpus))
 		tag_pr_notice("failed to add opp framework table\n");
+	else
+		cpufreq_opp_added[_get_cpu_dvfs_id(policy->cpu)] = true;
 
 	pd_ret = em_register_perf_domain(policy->cpus, NR_FREQ, &em_cb);
 	tag_pr_notice("energy model register result %d\n", pd_ret);
@@ -1322,6 +1329,14 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 
 static int _mt_cpufreq_exit(struct cpufreq_policy *policy)
 {
+	struct mt_cpu_dvfs *p = id_to_cpu_dvfs(_get_cpu_dvfs_id(policy->cpu));
+
+	p->mt_policy = NULL;
+	p->armpll_is_available = 0;
+	if (cpufreq_opp_added[_get_cpu_dvfs_id(policy->cpu)]) {
+		dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
+		cpufreq_opp_added[_get_cpu_dvfs_id(policy->cpu)] = false;
+	}
 	return 0;
 }
 
@@ -1606,13 +1621,16 @@ static int cpuhp_cpufreq_offline(unsigned int cpu)
 	return 0;
 }
 
-static enum cpuhp_state hp_online;
+static int hp_online;
+static struct notifier_block cpufreq_pm_nb = {
+	.notifier_call = _mt_cpufreq_pm_callback,
+};
 static int _mt_cpufreq_pdrv_probe(struct platform_device *pdev)
 {
 
 	unsigned int lv = _mt_cpufreq_get_cpu_level();
 
-	unsigned int ret;
+	int ret;
 	struct mt_cpu_dvfs *p;
 	int j;
 #ifndef CONFIG_HYBRID_CPU_DVFS
@@ -1623,13 +1641,18 @@ static int _mt_cpufreq_pdrv_probe(struct platform_device *pdev)
 #endif
 
 	FUNC_ENTER(FUNC_LV_MODULE);
-	/* init proc */
-	cpufreq_procfs_init();
+	/* The earlier table initcall can fail independently of this probe. */
+	for_each_cpu_dvfs(j, p) {
+		if (!p->freq_tbl_for_cpufreq)
+			return -ENOMEM;
+	}
 	_mt_cpufreq_aee_init();
 
 	ret = mt_cpufreq_regulator_map(pdev);
-	if (ret)
+	if (ret) {
 		tag_pr_notice("%s regulator map fail\n", __func__);
+		return ret;
+	}
 
 #ifdef CONFIG_HYBRID_CPU_DVFS
 #ifdef INIT_MCUPM_VOLTAGE_SETTING
@@ -1668,11 +1691,19 @@ static int _mt_cpufreq_pdrv_probe(struct platform_device *pdev)
 		}
 #endif
 	}
-	cpufreq_register_driver(&_mt_cpufreq_driver);
+	ret = cpufreq_register_driver(&_mt_cpufreq_driver);
+	if (ret) {
+		dvfs_init_flag = 0;
+		return ret;
+	}
 	hp_online = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
 						   "cpu_dvfs:online",
 						   cpuhp_cpufreq_online,
 						   cpuhp_cpufreq_offline);
+	if (hp_online < 0) {
+		ret = hp_online;
+		goto unregister_cpufreq;
+	}
 
 	for_each_cpu_dvfs(j, p) {
 		_sync_opp_tbl_idx(p);
@@ -1682,20 +1713,45 @@ static int _mt_cpufreq_pdrv_probe(struct platform_device *pdev)
 			p->freq_tbl_for_cpufreq, p->nr_opp_tbl, lv);
 
 	}
-	mt_ppm_register_client(PPM_CLIENT_DVFS, &ppm_limit_callback);
-	pm_notifier(_mt_cpufreq_pm_callback, 0);
+	ret = register_pm_notifier(&cpufreq_pm_nb);
+	if (ret)
+		goto remove_cpuhp;
+
+	/* Policies exist now; never publish an unprotected successful probe. */
+	ret = mt_ppm_register_client(PPM_CLIENT_DVFS, &ppm_limit_callback);
+	if (ret)
+		goto unregister_pm;
+	ret = cpufreq_procfs_init();
+	if (ret)
+		goto unregister_ppm;
 
 	FUNC_EXIT(FUNC_LV_MODULE);
 
 	return 0;
+
+unregister_ppm:
+	/* Release PPM's policy references BEFORE cpufreq unregister waits. */
+	mt_ppm_unregister_client(PPM_CLIENT_DVFS, &ppm_limit_callback);
+unregister_pm:
+	unregister_pm_notifier(&cpufreq_pm_nb);
+remove_cpuhp:
+	cpuhp_remove_state_nocalls(hp_online);
+unregister_cpufreq:
+	cpufreq_unregister_driver(&_mt_cpufreq_driver);
+	dvfs_init_flag = 0;
+	return ret;
 }
 
 static int _mt_cpufreq_pdrv_remove(struct platform_device *pdev)
 {
 	FUNC_ENTER(FUNC_LV_MODULE);
 
+	cpufreq_procfs_exit();
+	unregister_pm_notifier(&cpufreq_pm_nb);
+	mt_ppm_unregister_client(PPM_CLIENT_DVFS, &ppm_limit_callback);
 	cpuhp_remove_state_nocalls(hp_online);
 	cpufreq_unregister_driver(&_mt_cpufreq_driver);
+	dvfs_init_flag = 0;
 
 	FUNC_EXIT(FUNC_LV_MODULE);
 
@@ -1745,6 +1801,7 @@ static int __init _mt_cpufreq_tbl_init(void)
 	int i, j;
 	struct opp_tbl_info *opp_tbl_info;
 	struct cpufreq_frequency_table *table;
+	bool allocated[NR_MT_CPU_DVFS] = { false };
 #ifdef ENABLE_DOE
 	struct cpudvfs_doe *d = &dvfs_doe;
 
@@ -1768,7 +1825,7 @@ static int __init _mt_cpufreq_tbl_init(void)
 			(opp_tbl_info->size + 1) * sizeof(*table), GFP_KERNEL);
 
 			if (!table)
-				return -ENOMEM;
+				goto free_tables;
 
 			for (i = 0; i < opp_tbl_info->size; i++) {
 				table[i].driver_data = i;
@@ -1783,9 +1840,20 @@ static int __init _mt_cpufreq_tbl_init(void)
 			p->opp_tbl = opp_tbl_info->opp_tbl;
 			p->nr_opp_tbl = opp_tbl_info->size;
 			p->freq_tbl_for_cpufreq = table;
+			allocated[j] = true;
 		}
 	}
 	return 0;
+free_tables:
+	for_each_cpu_dvfs(j, p) {
+		if (!allocated[j])
+			continue;
+		kfree(p->freq_tbl_for_cpufreq);
+		p->freq_tbl_for_cpufreq = NULL;
+		p->opp_tbl = NULL;
+		p->nr_opp_tbl = 0;
+	}
+	return -ENOMEM;
 }
 
 static int __init _mt_cpufreq_pdrv_init(void)

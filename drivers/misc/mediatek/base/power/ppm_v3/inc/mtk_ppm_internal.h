@@ -217,9 +217,11 @@ struct ppm_cluster_info {
 	int	doe_min;
 	struct freq_qos_request *max_freq_req;
 	struct freq_qos_request *min_freq_req;
+	struct cpufreq_policy *qos_policy;
 };
 
 struct ppm_data {
+	bool is_initialized;
 	bool is_enabled;
 	bool is_doe_enabled;
 	bool is_in_suspend;
@@ -311,7 +313,8 @@ extern void aee_rr_rec_ppm_policy_mask(u32 val);
 extern void aee_rr_rec_ppm_waiting_for_pbm(u8 val);
 #endif
 
-extern void ppm_init_qos_request(void);
+extern int ppm_init_qos_request(void);
+extern void ppm_remove_qos_request(void);
 
 #define trace_ppm_update(a, b, c, d) do { } while (0)
 static inline int arch_get_cluster_cpus(struct cpumask *cpus, int cluster_id)

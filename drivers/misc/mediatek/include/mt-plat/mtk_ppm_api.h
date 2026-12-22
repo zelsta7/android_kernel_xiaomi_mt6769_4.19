@@ -100,7 +100,9 @@ struct ppm_limit_data {
 /*==============================================================*/
 /* APIs                                                         */
 /*==============================================================*/
-extern void mt_ppm_register_client(enum ppm_client client,
+extern int mt_ppm_register_client(enum ppm_client client,
+	void (*limit)(struct ppm_client_req req));
+extern void mt_ppm_unregister_client(enum ppm_client client,
 	void (*limit)(struct ppm_client_req req));
 
 /* SYS boost policy */
