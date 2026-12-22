@@ -9,6 +9,7 @@ enum ksu_manager_type {
 	KSU_MANAGER_OFFICIAL,
 	KSU_MANAGER_KSUN,
 	KSU_MANAGER_BKSU,
+	KSU_MANAGER_KAZESU,
 };
 
 /* 1 trusted, 0 rejected, negative errno for a scan that must be retried. */
