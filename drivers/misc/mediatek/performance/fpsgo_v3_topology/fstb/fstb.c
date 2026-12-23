@@ -442,6 +442,84 @@ int switch_fps_range(int nr_level, struct fps_level *level)
 		return 1;
 }
 
+/* Caller holds fstb_lock. A zero bufID is a pending native UI-control record. */
+static struct FSTB_FRAME_INFO *fstb_alloc_frame_info(int pid,
+		unsigned long long bufID, int hwui_flag)
+{
+	struct FSTB_FRAME_INFO *iter;
+	struct task_struct *tsk, *gtsk = NULL;
+
+	iter = vzalloc(sizeof(*iter));
+	if (!iter)
+		return NULL;
+	iter->pid = pid;
+	iter->bufid = bufID;
+	iter->hwui_flag = hwui_flag;
+	iter->target_fps = max_fps_limit;
+	iter->queue_fps = max_fps_limit;
+	iter->target_fps_margin_dbnc_a = margin_mode_dbnc_a;
+	iter->target_fps_margin_dbnc_b = margin_mode_dbnc_b;
+	iter->target_fps_margin_gpu_dbnc_a = margin_mode_gpu_dbnc_a;
+	iter->target_fps_margin_gpu_dbnc_b = margin_mode_gpu_dbnc_b;
+	iter->quantile_cpu_time = -1;
+	iter->quantile_gpu_time = -1;
+	iter->new_info = 1;
+
+	rcu_read_lock();
+	tsk = find_task_by_vpid(pid);
+	if (tsk) {
+		gtsk = find_task_by_vpid(tsk->tgid);
+		if (gtsk)
+			get_task_struct(gtsk);
+	}
+	rcu_read_unlock();
+	if (gtsk) {
+		strncpy(iter->proc_name, gtsk->comm, sizeof(iter->proc_name));
+		iter->proc_name[sizeof(iter->proc_name) - 1] = '\0';
+		iter->proc_id = gtsk->pid;
+		put_task_struct(gtsk);
+	}
+	return iter;
+}
+
+/* Native PowerHAL contract: positive TID controls, negative TID bypasses. */
+static int switch_ui_ctrl(int pid, int set_ctrl)
+{
+	struct FSTB_FRAME_INFO *iter;
+	int found = 0;
+	bool alive;
+
+	if (pid <= 0 || pid > PID_MAX_LIMIT || (set_ctrl != 0 && set_ctrl != 1))
+		return -EINVAL;
+	rcu_read_lock();
+	alive = find_task_by_vpid(pid) != NULL;
+	rcu_read_unlock();
+	if (!alive)
+		return -ESRCH;
+
+	mutex_lock(&fstb_lock);
+	hlist_for_each_entry(iter, &fstb_frame_infos, hlist) {
+		if (iter->pid != pid)
+			continue;
+		found = 1;
+		if (!set_ctrl)
+			iter->sbe_state = -1;
+		else if (iter->sbe_state == -1)
+			iter->sbe_state = 0;
+	}
+	if (!found) {
+		iter = fstb_alloc_frame_info(pid, 0, RENDER_INFO_HWUI_TYPE);
+		if (!iter) {
+			mutex_unlock(&fstb_lock);
+			return -ENOMEM;
+		}
+		iter->sbe_state = set_ctrl ? 0 : -1;
+		hlist_add_head(&iter->hlist, &fstb_frame_infos);
+	}
+	mutex_unlock(&fstb_lock);
+	return 0;
+}
+
 int switch_thread_max_fps(int pid, int set_max)
 {
 	struct FSTB_FRAME_INFO *iter;
@@ -1277,7 +1355,6 @@ void fpsgo_comp2fstb_queue_time_update(int pid, unsigned long long bufID,
 	struct FSTB_FRAME_INFO *iter;
 	ktime_t cur_time;
 	long long cur_time_us = 0;
-	struct task_struct *tsk = NULL, *gtsk = NULL;
 	int tmp_jump_check_num = 0;
 
 	mutex_lock(&fstb_lock);
@@ -1299,7 +1376,8 @@ void fpsgo_comp2fstb_queue_time_update(int pid, unsigned long long bufID,
 	cur_time_us = ktime_to_us(cur_time);
 
 	hlist_for_each_entry(iter, &fstb_frame_infos, hlist) {
-		if (iter->pid == pid && iter->bufid == bufID)
+		if (iter->pid == pid &&
+				(iter->bufid == bufID || !iter->bufid))
 			break;
 	}
 
@@ -1307,74 +1385,22 @@ void fpsgo_comp2fstb_queue_time_update(int pid, unsigned long long bufID,
 	if (iter == NULL) {
 		struct FSTB_FRAME_INFO *new_frame_info;
 
-		new_frame_info = vmalloc(sizeof(*new_frame_info));
+		new_frame_info = fstb_alloc_frame_info(pid, bufID, hwui_flag);
 		if (new_frame_info == NULL)
 			goto out;
 
-		new_frame_info->pid = pid;
-		new_frame_info->target_fps = max_fps_limit;
-		new_frame_info->target_fps_margin = 0;
-		new_frame_info->target_fps_margin_gpu = 0;
-		new_frame_info->target_fps_margin2 = 0;
-		new_frame_info->target_fps_margin_dbnc_a = margin_mode_dbnc_a;
-		new_frame_info->target_fps_margin_dbnc_b = margin_mode_dbnc_b;
-		new_frame_info->target_fps_margin_gpu_dbnc_a = margin_mode_gpu_dbnc_a;
-		new_frame_info->target_fps_margin_gpu_dbnc_b = margin_mode_gpu_dbnc_b;
-		new_frame_info->target_fps_diff = 0;
-		new_frame_info->sbe_state = 0;
-		new_frame_info->target_fps_notifying = 0;
-		new_frame_info->queue_fps = max_fps_limit;
-		new_frame_info->bufid = bufID;
-		new_frame_info->queue_time_begin = 0;
-		new_frame_info->queue_time_end = 0;
-		new_frame_info->weighted_cpu_time_begin = 0;
-		new_frame_info->weighted_cpu_time_end = 0;
-		new_frame_info->weighted_gpu_time_begin = 0;
-		new_frame_info->weighted_gpu_time_end = 0;
-		new_frame_info->quantile_cpu_time = -1;
-		new_frame_info->quantile_gpu_time = -1;
-		new_frame_info->new_info = 1;
-		new_frame_info->m_c_time = 0;
-		new_frame_info->m_c_cap = 0;
-		new_frame_info->m_v_time = 0;
-		new_frame_info->m_v_cap = 0;
-		new_frame_info->m_m_time = 0;
-		new_frame_info->m_m_cap = 0;
-		new_frame_info->gblock_b = 0ULL;
-		new_frame_info->gblock_time = 0ULL;
-		new_frame_info->fps_raise_flag = 0;
-		new_frame_info->vote_i = 0;
-		new_frame_info->render_idle_cnt = 0;
-		new_frame_info->hwui_flag = hwui_flag;
-
-		rcu_read_lock();
-		tsk = find_task_by_vpid(pid);
-		if (tsk) {
-			get_task_struct(tsk);
-			gtsk = find_task_by_vpid(tsk->tgid);
-			put_task_struct(tsk);
-			if (gtsk)
-				get_task_struct(gtsk);
-		}
-		rcu_read_unlock();
-
-		if (gtsk) {
-			strncpy(new_frame_info->proc_name, gtsk->comm, 16);
-			new_frame_info->proc_name[15] = '\0';
-			new_frame_info->proc_id = gtsk->pid;
-			put_task_struct(gtsk);
-		} else {
-			new_frame_info->proc_name[0] = '\0';
-			new_frame_info->proc_id = 0;
-		}
-
 		iter = new_frame_info;
 		hlist_add_head(&iter->hlist, &fstb_frame_infos);
-		{
-			struct pob_fpsgo_qtsk_info pffi = {iter->pid};
+	}
 
-			pob_fpsgo_qtsk_update(POB_FPSGO_QTSK_ADD, &pffi);
-		}
+	if (!iter->bufid)
+		iter->bufid = bufID;
+	iter->hwui_flag = hwui_flag;
+	if (iter->new_info) {
+		struct pob_fpsgo_qtsk_info pffi = {iter->pid};
+
+		pob_fpsgo_qtsk_update(POB_FPSGO_QTSK_ADD, &pffi);
+		iter->new_info = 0;
 	}
 
 	if (iter->queue_time_begin < 0 ||
@@ -2162,6 +2188,31 @@ static ssize_t set_render_no_ctrl_store(struct kobject *kobj,
 
 static KOBJ_ATTR_RW(set_render_no_ctrl);
 
+static ssize_t set_ui_ctrl_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	/* Signed-TID command endpoint, like the native per-render controls. */
+	return 0;
+}
+
+static ssize_t set_ui_ctrl_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	int arg, ret;
+
+	if (!count || count >= FPSGO_SYSFS_MAX_BUFF_SIZE)
+		return -EINVAL;
+	ret = kstrtoint(buf, 0, &arg);
+	if (ret)
+		return ret;
+	if (!arg || arg == INT_MIN)
+		return -EINVAL;
+	ret = switch_ui_ctrl(arg > 0 ? arg : -arg, arg > 0);
+	return ret ? ret : count;
+}
+
+static KOBJ_ATTR_RW(set_ui_ctrl);
+
 static ssize_t set_render_max_fps_show(struct kobject *kobj,
 		struct kobj_attribute *attr,
 		char *buf)
@@ -2874,6 +2925,8 @@ int mtk_fstb_init(void)
 		fpsgo_sysfs_create_file(fstb_kobj,
 				&kobj_attr_set_render_no_ctrl);
 		fpsgo_sysfs_create_file(fstb_kobj,
+				&kobj_attr_set_ui_ctrl);
+		fpsgo_sysfs_create_file(fstb_kobj,
 				&kobj_attr_adopt_low_fps);
 	}
 
@@ -2930,6 +2983,8 @@ int mtk_fstb_exit(void)
 			&kobj_attr_set_render_max_fps);
 	fpsgo_sysfs_remove_file(fstb_kobj,
 			&kobj_attr_set_render_no_ctrl);
+	fpsgo_sysfs_remove_file(fstb_kobj,
+			&kobj_attr_set_ui_ctrl);
 	fpsgo_sysfs_remove_file(fstb_kobj,
 			&kobj_attr_adopt_low_fps);
 
