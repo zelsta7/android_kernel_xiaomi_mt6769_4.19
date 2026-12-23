@@ -1,6 +1,15 @@
 Selene FPSGO development branch
 ==============================
 
+.. important::
+
+   KernelSU and rooted saved configs have since been removed from this branch.
+   Use ``review-20261222/config/fpsgo-unrooted.config`` as the derived candidate;
+   see ``admin-guide/selene-build-configs.rst`` for its validation limits.
+   The KSU-only image/config instructions and acceptance evidence below are
+   historical, not current build requirements. No existing image was changed
+   or newly validated by the removal.
+
 Current review is **not activation-ready**. Targeted component compilation/LTO
 and native-publication CFI checks pass, including the parent rerun on the merged
 working source. The verified baseline merge is committed; current acceptance

@@ -1,3 +1,9 @@
+> Historical review record: KernelSU and rooted saved configs were later
+> removed from this branch. KSU-only build requirements, config paths and
+> hashes below describe the earlier integration, not the current tip.
+> Current candidate: `config/fpsgo-unrooted.config`; see
+> `Documentation/admin-guide/selene-build-configs.rst` for validation limits.
+
 # FPSGO implementation handoff — component link authorized, final link gated
 
 **Source-publication status: NO FULL BUILD YET.** The exact parent-owned branch
