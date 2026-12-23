@@ -265,6 +265,13 @@ int fpsgo_ctrl2fstb_switch_fstb(int enable)
 
 	mtk_fstb_dprintk_always("%s %d\n", __func__, fstb_enable);
 	if (!fstb_enable) {
+		/* The stopped worker cannot age these flags out after disable. */
+		fstb_active = 0;
+		fstb_active_dbncd = 0;
+		fstb_idle_cnt = 0;
+		/* The timer callback only queues work; it never takes fstb_lock. */
+		disable_fstb_timer();
+		fpsgo_fstb2eara_notify_fps_active(0);
 #ifdef CONFIG_MTK_FPSGO_SYSLIMITER
 		syslimiter_update_dfrc_fps(-1);
 #endif
@@ -307,11 +314,14 @@ static void switch_fstb_active(void)
 
 int switch_sample_window(long long time_usec)
 {
-	if (time_usec < 0 ||
+	/* Also used as a divisor and the statistics timer interval. */
+	if (time_usec <= 0 ||
 			time_usec > 1000000 * FRAME_TIME_BUFFER_SIZE / 120)
 		return -EINVAL;
 
+	mutex_lock(&fstb_lock);
 	FRAME_TIME_WINDOW_SIZE_US = ADJUST_INTERVAL_US = time_usec;
+	mutex_unlock(&fstb_lock);
 
 	return 0;
 }
@@ -1976,6 +1986,11 @@ static void fstb_fps_stats(struct work_struct *work)
 		kfree(work);
 
 	mutex_lock(&fstb_lock);
+	/* A timer or enable work item may have been queued before disable. */
+	if (!fstb_enable) {
+		mutex_unlock(&fstb_lock);
+		return;
+	}
 
 	if (gbe_fstb2gbe_poll_fp)
 		gbe_fstb2gbe_poll_fp(&fstb_frame_infos);
@@ -2482,23 +2497,25 @@ static ssize_t fstb_tune_window_size_show(struct kobject *kobj,
 		struct kobj_attribute *attr,
 		char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%d\n", FRAME_TIME_WINDOW_SIZE_US);
+	return scnprintf(buf, PAGE_SIZE, "%lld\n",
+			READ_ONCE(FRAME_TIME_WINDOW_SIZE_US));
 }
 
 static ssize_t fstb_tune_window_size_store(struct kobject *kobj,
 		struct kobj_attribute *attr,
 		const char *buf, size_t count)
 {
-	char acBuffer[FPSGO_SYSFS_MAX_BUFF_SIZE];
-	int arg;
+	long long arg;
+	int ret;
 
-	if ((count > 0) && (count < FPSGO_SYSFS_MAX_BUFF_SIZE)) {
-		if (scnprintf(acBuffer, FPSGO_SYSFS_MAX_BUFF_SIZE, "%s", buf)) {
-			if (kstrtoint(acBuffer, 0, &arg) == 0)
-				switch_sample_window(arg);
-		}
-	}
-
+	if (!count || count >= FPSGO_SYSFS_MAX_BUFF_SIZE)
+		return -EINVAL;
+	ret = kstrtoll(buf, 0, &arg);
+	if (ret)
+		return ret;
+	ret = switch_sample_window(arg);
+	if (ret)
+		return ret;
 	return count;
 }
 
@@ -2772,7 +2789,7 @@ static ssize_t fstb_debug_store(struct kobject *kobj,
 		const char *buf, size_t count)
 {
 	char acBuffer[FPSGO_SYSFS_MAX_BUFF_SIZE];
-	int k_enable, klog_on;
+	int k_enable, klog_on = -1;
 
 	if ((count > 0) && (count < FPSGO_SYSFS_MAX_BUFF_SIZE)) {
 		if (scnprintf(acBuffer, FPSGO_SYSFS_MAX_BUFF_SIZE, "%s", buf)) {
