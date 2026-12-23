@@ -1,30 +1,28 @@
 Selene pinned test-build configurations
 =====================================
 
-The three resolved baseline configurations in ``review-20261222/config`` are
-preserved build inputs, not evidence of successful final builds or device tests:
+KernelSU integration and rooted saved configurations have been removed from
+the published branch tips. Their source, configuration and review history remain
+available in earlier commits; no history was rewritten. SUSFS and NoMount source
+support is retained, but the saved unrooted configuration does not enable SUSFS.
 
-* ``unrooted.config``: no KernelSU or SUSFS.
-* ``ksu.config``: KernelSU, without SUSFS.
-* ``ksu-susfs-retained-profile.config``: KernelSU and the retained Desktop/last
-  SUSFS feature selection, with SUSFS logging disabled.
-
-Their SHA-256 hashes, respectively, are::
+The preserved baseline input is ``review-20261222/config/unrooted.config``:
+no KernelSU or SUSFS. Its original bytes and SHA-256 are unchanged::
 
   ce33bca431870fa2fdacc37b358a86ec00323d4cb1189851d3a42e96029cd409
-  0e31b46c4c089999bde0a8971790ddc7b64288ebdf54f9b128da7eec5346dedc
-  c252e62d2fba1a5fc428df6a1e5fc4e42ce42e41b5cc5c8028df3703fcfc6dd0
 
 Use the pinned Android r596125 Clang 22.0.2 toolchain, ThinLTO, enforcing CFI,
-shadow call stack and cortex-a55 tuning. Do not replace the selected SUSFS
-configuration with the earlier minimal-feature candidate or enable legacy
-scheduler/GED routes merely to satisfy vendor path names. Retain thermal limits,
-SELinux enforcement and existing frequency tables.
+shadow call stack and cortex-a55 tuning. Retain thermal limits, SELinux
+enforcement and existing frequency tables. Do not enable legacy scheduler/GED
+routes merely to satisfy vendor path names.
 
-FPSGO is separate, KSU-only, on ``eternal-optimised-fpsgo``. Its additional
-``review-20261222/config/fpsgo-ksu.config`` enables only MTK_FPSGO_V3 and
-MTK_FPSGO_XGF_ROCK relative to the baseline KSU configuration. Compilation does
-not prove that its vendor frame-producer chain works or that FPSGO is activated.
+FPSGO is separate on ``eternal-optimised-fpsgo``. That branch carries an
+``fpsgo-unrooted.config`` and matching fragment under ``review-20261222/config``.
+The config adds only MTK_FPSGO_V3 and MTK_FPSGO_XGF_ROCK to the preserved
+unrooted baseline. It is a derived candidate, not a newly resolved or tested
+final build input; rerun olddefconfig with the pinned toolchain before building.
+Earlier FPSGO KSU-only configs and their hashes in the review records are
+historical and do not describe the current branch tip.
 
 Boot repacks must use only the user's preserved ``Desktop/last`` templates.
 Final kernel builds, matching vendor packaging, boot verification and runtime
