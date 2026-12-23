@@ -619,14 +619,35 @@ int switch_percentile_frametime(int ratio)
 	if (ratio < 0 ||  ratio > 100)
 		return -EINVAL;
 
+	mutex_lock(&fstb_lock);
 	QUANTILE = ratio;
+	mutex_unlock(&fstb_lock);
 
 	return 0;
 }
 
 static int cmplonglong(const void *a, const void *b)
 {
-	return *(long long *)a - *(long long *)b;
+	unsigned long long x = *(const unsigned long long *)a;
+	unsigned long long y = *(const unsigned long long *)b;
+
+	return (x > y) - (x < y);
+}
+
+/* Caller holds fstb_lock, including against percentile changes. */
+static int fstb_frame_time_quantile(unsigned long long *samples,
+		unsigned long long *sorted, int begin, int end)
+{
+	int count, index;
+
+	if (begin < 0 || end > FRAME_TIME_BUFFER_SIZE || begin >= end)
+		return -1;
+	count = end - begin;
+	memcpy(sorted, samples + begin, sizeof(*sorted) * count);
+	sort(sorted, count, sizeof(*sorted), cmplonglong, NULL);
+	/* Keep the existing rank convention; 100% selects the last sample. */
+	index = min(QUANTILE * count / 100, count - 1);
+	return min_t(unsigned long long, sorted[index], INT_MAX);
 }
 
 void fpsgo_ctrl2fstb_dfrc_fps(int fps)
@@ -768,39 +789,9 @@ void gpu_time_update(long long t_gpu, unsigned int cur_freq,
 
 static int get_gpu_frame_time(struct FSTB_FRAME_INFO *iter)
 {
-	int ret = INT_MAX;
-	/*copy entries to temp array*/
-	/*sort this array*/
-	if (iter->weighted_gpu_time_end - iter->weighted_gpu_time_begin
-		> 0 &&
-		iter->weighted_gpu_time_end - iter->weighted_gpu_time_begin
-		< FRAME_TIME_BUFFER_SIZE) {
-		memcpy(iter->sorted_weighted_gpu_time,
-		&(iter->weighted_gpu_time[iter->weighted_gpu_time_begin]),
-		sizeof(long long) *
-		(iter->weighted_gpu_time_end - iter->weighted_gpu_time_begin));
-		sort(iter->sorted_weighted_gpu_time,
-		iter->weighted_gpu_time_end - iter->weighted_gpu_time_begin,
-		sizeof(long long), cmplonglong, NULL);
-	}
-
-	/*update nth value*/
-	if (iter->weighted_gpu_time_end - iter->weighted_gpu_time_begin) {
-		if (
-			iter->sorted_weighted_gpu_time[
-				QUANTILE*
-				(iter->weighted_gpu_time_end-
-				 iter->weighted_gpu_time_begin)/100]
-			> INT_MAX)
-			ret = INT_MAX;
-		else
-			ret =
-				iter->sorted_weighted_gpu_time[
-					QUANTILE*
-					(iter->weighted_gpu_time_end-
-					 iter->weighted_gpu_time_begin)/100];
-	} else
-		ret = -1;
+	int ret = fstb_frame_time_quantile(iter->weighted_gpu_time,
+			iter->sorted_weighted_gpu_time,
+			iter->weighted_gpu_time_begin, iter->weighted_gpu_time_end);
 
 	fpsgo_systrace_c_fstb_man(iter->pid, iter->bufid, ret,
 			"quantile_weighted_gpu_time");
@@ -1186,40 +1177,9 @@ int fpsgo_comp2fstb_enq_end(int pid, unsigned long long bufID,
 
 static long long get_cpu_frame_time(struct FSTB_FRAME_INFO *iter)
 {
-	long long ret = INT_MAX;
-	/*copy entries to temp array*/
-	/*sort this array*/
-	if (iter->weighted_cpu_time_end - iter->weighted_cpu_time_begin > 0 &&
-		iter->weighted_cpu_time_end - iter->weighted_cpu_time_begin <
-		FRAME_TIME_BUFFER_SIZE) {
-		memcpy(iter->sorted_weighted_cpu_time,
-		&(iter->weighted_cpu_time[iter->weighted_cpu_time_begin]),
-		sizeof(long long) *
-		(iter->weighted_cpu_time_end -
-		 iter->weighted_cpu_time_begin));
-		sort(iter->sorted_weighted_cpu_time,
-		iter->weighted_cpu_time_end -
-		iter->weighted_cpu_time_begin,
-		sizeof(long long), cmplonglong, NULL);
-	}
-
-	/*update nth value*/
-	if (iter->weighted_cpu_time_end - iter->weighted_cpu_time_begin) {
-		if (
-			iter->sorted_weighted_cpu_time[
-				QUANTILE*
-				(iter->weighted_cpu_time_end-
-				 iter->weighted_cpu_time_begin)/100]
-			> INT_MAX)
-			ret = INT_MAX;
-		else
-			ret =
-				iter->sorted_weighted_cpu_time[
-					QUANTILE*
-					(iter->weighted_cpu_time_end-
-					 iter->weighted_cpu_time_begin)/100];
-	} else
-		ret = -1;
+	long long ret = fstb_frame_time_quantile(iter->weighted_cpu_time,
+			iter->sorted_weighted_cpu_time,
+			iter->weighted_cpu_time_begin, iter->weighted_cpu_time_end);
 
 	fpsgo_systrace_c_fstb_man(iter->pid, iter->bufid, ret,
 		"quantile_weighted_cpu_time");
