@@ -443,6 +443,15 @@ signed int battery_meter_get_VSense(void)
 		return pmic_get_ibus();
 }
 
+#ifdef CONFIG_TARGET_PRODUCT_SELENE
+/* Reporting only: keep profile selection and learned/aged Qmax independent. */
+static int selene_charge_full_design_uah(int battery_id)
+{
+	/* NVT/COSMX (IDs 0/1): 5000 mAh; SWD/fallback: 6000 mAh. */
+	return (battery_id == 0 || battery_id == 1) ? 5000000 : 6000000;
+}
+#endif
+
 static int bms_get_property(struct power_supply *psy,
 		enum power_supply_property psp, union power_supply_propval *val)
 {
@@ -503,10 +512,7 @@ static int bms_get_property(struct power_supply *psy,
 #ifndef CONFIG_TARGET_PRODUCT_SELENE
 		val->intval = 5020000;
 #else
-		if(gm.battery_id == 0 || gm.battery_id == 1)
-			val->intval = 6000000;
-		else
-			val->intval = 5000000;
+		val->intval = selene_charge_full_design_uah(gm.battery_id);
 #endif
 		break;
 	case POWER_SUPPLY_PROP_RESISTANCE:
@@ -676,10 +682,7 @@ static int battery_get_property(struct power_supply *psy,
 #ifndef CONFIG_TARGET_PRODUCT_SELENE
 		val->intval = 5020000;
 #else
-		if(gm.battery_id == 0 || gm.battery_id == 1)
-			val->intval = 6000000;
-		else
-			val->intval = 5000000;
+		val->intval = selene_charge_full_design_uah(gm.battery_id);
 #endif
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
@@ -704,9 +707,9 @@ static int battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 #ifdef CONFIG_TARGET_PRODUCT_SELENE
-		/* Follow the installed pack instead of the generic 5020 mAh. */
+		/* Nominal estimate, not a measured coulomb counter. */
 		val->intval = gm.ui_soc *
-			((gm.battery_id == 0 || gm.battery_id == 1) ? 60000 : 50000);
+			(selene_charge_full_design_uah(gm.battery_id) / 100);
 #else
 		val->intval = gm.ui_soc * 5020 * 1000 / 100;
 #endif
