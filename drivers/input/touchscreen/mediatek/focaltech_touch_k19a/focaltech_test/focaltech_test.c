@@ -33,6 +33,7 @@
 * Included header files
 *****************************************************************************/
 #include "focaltech_test.h"
+#include <linux/fs.h>
 #include "linux/uaccess.h"
 
 /*****************************************************************************
@@ -2734,6 +2735,12 @@ static ssize_t fts_tp_selftest_write(struct file *file, const char __user *buffe
 	char fwname[FILE_NAME_LENGTH] = "focaltech_mp_fw_tianma.ini";
 	struct fts_ts_data *ts_data = fts_data;
 	struct input_dev *input_dev;
+
+	if (!count)
+		return 0;
+	if (count > sizeof(tmp))
+		return -EINVAL;
+
 	my_test_result = 0;
 
 	if (copy_from_user(tmp, buffer, count)) {
@@ -2806,23 +2813,16 @@ static ssize_t fts_tp_selftest_write(struct file *file, const char __user *buffe
 
 static ssize_t fts_tp_selftest_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
 {
-	char tmp[4096];
+	char tmp[16];
 	int cnt;
 
 	FTS_TEST_FUNC_ENTER();
 
-	if (*pos != 0)
-		return 0;
-
-	cnt = snprintf(tmp, PAGE_SIZE, "%d\n", my_test_result);
+	cnt = scnprintf(tmp, sizeof(tmp), "%d\n", my_test_result);
 
 	FTS_TEST_INFO("%s: tmp = %s, self_test_result=%d\n", __func__, tmp, my_test_result);
-	if (copy_to_user(buf, tmp, strlen(tmp)))
-		return -EFAULT;
-
-	*pos += cnt;
 	FTS_TEST_FUNC_EXIT();
-	return cnt;
+	return simple_read_from_buffer(buf, count, pos, tmp, cnt);
 
 }
 static const struct file_operations fts_tp_selftest_ops = {
