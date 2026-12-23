@@ -37,7 +37,9 @@ static const struct kernel_param_ops block_modules_param_ops = {
 };
 module_param_cb(block_modules, &block_modules_param_ops, NULL, 0);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64) && \
+	(defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) || defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK) || \
+	 defined(CONFIG_KSU_LSM_SECURITY_HOOKS))
 #define __AARCH64_init_module 105
 static syscall_fn_t aarch64_init_module __read_mostly = nullptr;
 asmlinkage long hook_aarch64_init_module_ret(const struct pt_regs *regs)
@@ -129,7 +131,9 @@ void __init ksu_module_blacklist_init(void)
 	kick_all_cpus_sync();
 	pr_info("module_blacklist: blocking modules: %s\n", merged);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(CONFIG_ARM64) && \
+	(defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) || defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK) || \
+	 defined(CONFIG_KSU_LSM_SECURITY_HOOKS))
 	ksu_hook_syscall_init_module();
 #endif
 }

@@ -369,7 +369,10 @@ try_again:
 	goto try_again;
 
 page_ok:
-#if defined(KSU_HAS_ARM64_SELINUX_HIDE)
+#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) && !defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK) && !defined(CONFIG_KSU_LSM_SECURITY_HOOKS)
+	/* manual-hooks-only: no runtime fops/branch patching for selinux_hide */
+	pr_info("selinux_hide: manual mode, skipping runtime patch hooks\n");
+#elif defined(KSU_HAS_ARM64_SELINUX_HIDE)
 	init_arm64_selinux_hide();
 #else
 	ksu_init_hook_sel_handle_status_ops_open();
@@ -386,7 +389,11 @@ void ksu_avc_spoof_late_init(void)
 	static bool initialized;
 	if (!initialized) {
 		initialized = true;
+#if defined(CONFIG_KSU) && !defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE) && !defined(CONFIG_KSU_HACK_ARM64_BRANCH_LINK) && !defined(CONFIG_KSU_LSM_SECURITY_HOOKS)
+		/* manual-hooks-only: skip slow_avc_audit branch/kprobe patch */
+	#else
 		ksu_init_slow_avc_audit_hook();
+	#endif
 	}
 }
 
