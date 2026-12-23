@@ -40,41 +40,39 @@
 
 int alsps_ldo3_driver_init(void)
 {
-    int err = 0,gpio;
-    struct device_node *dev_node = NULL;
-    enum of_gpio_flags flags;
-    //FF_LOGV("'%s' enter.", __func__);
+	struct device_node *dev_node;
+	enum of_gpio_flags flags;
+	int gpio, err;
 
-    /* Find device tree node. */
-    dev_node = of_find_compatible_node(NULL, NULL, ALSPS_LDO_NODE);
-    if (!dev_node) {
-        //FF_LOGE("of_find_compatible_node(.., '%s') failed.", ALSPS_LDO_NODE);
-	    pr_debug("%s: do not find the alsps node\n", __func__);
-    }
+	dev_node = of_find_compatible_node(NULL, NULL, ALSPS_LDO_NODE);
+	if (!dev_node) {
+		pr_debug("%s: no ALSPS LDO node\n", __func__);
+		return -ENODEV;
+	}
 
-    /* Initialize ldoen pin. */
-    gpio = of_get_named_gpio_flags(dev_node, "alsps,ldoen_gpio", 0, &flags);
-    if (gpio < 0) {
-	    //FF_LOGE("g_config->gpio_ldoen_pin(%d) can not find.", gpio);
-        pr_debug("alsps:g_config->gpio_ldoen_pin(%d) can not find.", gpio);
-    }
-    else {
-	gpio_free(gpio);
-    }
-    if (!gpio_is_valid(gpio)) {
-        //FF_LOGE("g_config->gpio_ldoen_pin(%d) is invalid.", gpio);
-        pr_debug("alsps:g_config->gpio_ldoen_pin(%d) is invalid.", gpio);
-    }
-    err = gpio_request(gpio, "alsps_gpio_ldoen_pin");
-    if (err) {
-        //FF_LOGE("gpio_request(%d) failed= %d.", gpio, err);
-        pr_debug("alsps:gpio_request(%d) failed= %d.", gpio, err);
-    }
-    err = gpio_direction_output(gpio, 1);
-    if (err) {
-        //FF_LOGE("gpio_direction_output(%d, 1) failed= %d.", gpio, err);
-        pr_debug("alsps:gpio_direction_output(%d, 1) failed= %d.", gpio, err);
-    }
-   return err; 
-} 
+	gpio = of_get_named_gpio_flags(dev_node, "alsps,ldoen_gpio", 0, &flags);
+	of_node_put(dev_node);
+	if (gpio < 0) {
+		pr_err("%s: cannot get ALSPS LDO GPIO: %d\n", __func__, gpio);
+		return gpio;
+	}
+	if (!gpio_is_valid(gpio)) {
+		pr_err("%s: invalid ALSPS LDO GPIO: %d\n", __func__, gpio);
+		return -EINVAL;
+	}
+
+	err = gpio_request(gpio, "alsps_gpio_ldoen_pin");
+	if (err) {
+		pr_err("%s: cannot request ALSPS LDO GPIO: %d\n", __func__, err);
+		return err;
+	}
+
+	err = gpio_direction_output(gpio, 1);
+	if (err) {
+		pr_err("%s: cannot drive ALSPS LDO GPIO: %d\n", __func__, err);
+		gpio_free(gpio);
+	}
+
+	return err;
+}
 /*add psensor vdd3 compile by luozeng at 2021.3.24 end*/
