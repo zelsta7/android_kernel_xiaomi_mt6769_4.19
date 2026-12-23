@@ -27,11 +27,6 @@ int ksu_task_fix_setuid(struct cred *new, const struct cred *old, int flags)
 	return 0;
 }
 
-int ksu_bprm_check(struct linux_binprm *bprm)
-{
-	return 0;
-}
-
 int ksu_file_permission(struct file *file, int mask)
 {
 #if !defined(CONFIG_KSU_TAMPER_SYSCALL_TABLE)
