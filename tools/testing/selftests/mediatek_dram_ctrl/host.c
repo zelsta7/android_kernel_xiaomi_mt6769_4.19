@@ -182,12 +182,37 @@ static void platform_driver_unregister(struct platform_driver *d)
 	registered = NULL;
 }
 
+enum pid_type { PIDTYPE_PID = 0 };
+struct pid { int refs; bool alive; };
+static struct pid default_pid = { .alive = true };
+struct task_struct { struct pid *tgid; };
+static struct task_struct default_task = { .tgid = &default_pid };
+static __thread struct task_struct *fake_current;
+#define current (fake_current ? fake_current : &default_task)
+static inline struct pid *task_tgid(struct task_struct *tsk) { return tsk->tgid; }
+static int live_pid_refs;
+static struct pid *get_pid(struct pid *pid)
+{ assert(pid); pid->refs++; live_pid_refs++; return pid; }
+static void put_pid(struct pid *pid)
+{ assert(pid && pid->refs > 0); pid->refs--; live_pid_refs--; }
+static struct task_struct *pid_task(struct pid *pid, enum pid_type type)
+{ (void)type; assert(pid); return pid->alive ? &default_task : NULL; }
+static void rcu_read_lock(void) {}
+static void rcu_read_unlock(void) {}
+
+struct sim_proc { struct pid pid; struct task_struct task; };
+static void sim_init(struct sim_proc *p)
+{ memset(p, 0, sizeof(*p)); p->pid.alive = true; p->task.tgid = &p->pid; }
+static void sim_enter(struct sim_proc *p) { fake_current = &p->task; }
+static void sim_kill(struct sim_proc *p) { p->pid.alive = false; }
+
 /* PROC_MACROS */
 /* PRODUCTION_C */
 
 static void assert_clean(void)
 {
 	assert(!registered && !dram_driver_registered && !dram_proc_parent && !dram_owner);
+	assert(!live_pid_refs);
 	assert(!active_requests && adds == removes);
 	assert(vcore_value >= -1);
 #ifdef MTK_K14_DRM_BOOST
@@ -237,6 +262,16 @@ static struct proc_dir_entry *find_node(const char *name)
 	for (int i = 0; i < nnode; i++)
 		if (!nodes[i]->removed && !strcmp(nodes[i]->name, name)) return nodes[i];
 	return NULL;
+}
+static ssize_t write_node_as(struct sim_proc *p, struct proc_dir_entry *node, const char *text)
+{
+	sim_enter(p);
+	return write_node(node, text);
+}
+static void show_node(struct proc_dir_entry *node)
+{
+	struct file f = { .inode.data = node->data };
+	assert(node->fops && node->fops->open && !node->fops->open(&f.inode, &f));
 }
 static void callback_during_drain(struct proc_dir_entry *dir)
 {
@@ -405,12 +440,71 @@ static void test_fallback_faults(void)
 	dram_ctrl_exit(); assert_clean();
 }
 #endif
+static void test_dts_clients(void)
+{
+	static struct sim_proc a, b;
+
+	reset(); struct platform_device d = device();
+	registration_device = &d; assert(!dram_ctrl_init(&root) && !probe_result);
+	struct mtk_dram_ctrl *state = d.data;
+	struct proc_dir_entry *ddr = find_node("ddr");
+	sim_init(&a); sim_init(&b);
+
+	/* perfs fixture is {2,1,0}: val 0 is strongest state 2, val 2 state 0. */
+	assert(write_node_as(&a, ddr, "0") == 1 && state->ddr_request.value == 2);
+	assert(a.pid.refs == 1 && live_pid_refs == 1);
+	assert(write_node_as(&b, ddr, "2") == 1);
+	assert(state->ddr_request.value == 0 && state->curr_opp == 2);
+	assert(write_node_as(&b, ddr, "-1") == 2);
+	assert(state->ddr_request.value == 2 && state->curr_opp == 0);
+	sim_kill(&a);
+	assert(a.pid.refs == 1);
+	show_node(ddr);
+	assert(a.pid.refs == 0 && live_pid_refs == 1);
+	assert(state->ddr_request.value == MTK_PM_QOS_DDR_OPP_DEFAULT_VALUE);
+	sim_kill(&b);
+	dram_ctrl_exit(); assert(unreg_calls == 1); assert_clean();
+}
+#ifdef MTK_K14_DRM_BOOST
+#ifdef MTK_QOS_SUPPORT
+static void test_fallback_clients(void)
+{
+	static struct sim_proc a, b, procs[17];
+
+	reset(); assert(!dram_ctrl_init(&root));
+	struct proc_dir_entry *ddr = find_node("ddr");
+	sim_init(&a); sim_init(&b);
+	assert(write_node_as(&a, ddr, "1") == 1 && emi_request.value == 1 && ddr_now == 1);
+	assert(write_node_as(&b, ddr, "2") == 1 && emi_request.value == 1 && ddr_now == 1);
+	assert(write_node_as(&a, ddr, "-1") == 2 && emi_request.value == 2 && ddr_now == 2);
+	sim_kill(&b);
+	show_node(ddr);
+	assert(b.pid.refs == 0 && emi_request.value == -1 && ddr_now == -1);
+	dram_ctrl_exit(); assert_clean();
+
+	reset(); assert(!dram_ctrl_init(&root));
+	ddr = find_node("ddr");
+	for (int i = 0; i < 17; i++) sim_init(&procs[i]);
+	for (int i = 0; i < 16; i++)
+		assert(write_node_as(&procs[i], ddr, "1") == 1);
+	assert(write_node_as(&procs[16], ddr, "1") == -EBUSY);
+	assert(procs[16].pid.refs == 0);
+	sim_kill(&procs[5]);
+	assert(write_node_as(&procs[16], ddr, "1") == 1);
+	assert(procs[5].pid.refs == 0 && procs[16].pid.refs == 1);
+	dram_ctrl_exit(); assert_clean();
+}
+#endif
+#endif
 int main(void)
 {
 	test_entry_errors(); test_dts(); test_dts_faults(); test_genpd_and_rebind();
-	test_empty_opps();
+	test_empty_opps(); test_dts_clients();
 #ifdef MTK_K14_DRM_BOOST
 	test_fallback(); test_fallback_faults();
+#ifdef MTK_QOS_SUPPORT
+	test_fallback_clients();
+#endif
 #endif
 	reset(); puts("PASS: actual C lifecycle/publication/QoS/fault-injection/rundown tests");
 	return 0;

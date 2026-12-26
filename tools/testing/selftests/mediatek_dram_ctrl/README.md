@@ -36,6 +36,11 @@ Fault/ownership checks:
 - Initialized QoS/default state at every publication; exact add/remove balance.
 - Valid DTS indices use supplied performance states; invalid indices release to
   the existing default. Fallback preserves `-1..DDR_OPP_NUM-1` validation.
+- Per-process DDR aggregation on both the DTS and fallback `ddr` nodes: the
+  strongest active writer wins, one writer's `-1` release never clears
+  another's OPP, dead writers are reaped on the next read/write, and client
+  slot exhaustion returns `-EBUSY` with freed slots reusable. Simulated
+  writer identities are host-only `pid`/`task_struct` doubles.
 - Empty/missing OPP list releases without indexing or inventing OPPs.
 - Proc rundown blocks cleanup while callbacks can still use owned state; a
   callback invoked during mock rundown remains valid. A threaded exit and DFRC
