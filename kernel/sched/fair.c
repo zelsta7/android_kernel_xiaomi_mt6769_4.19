@@ -6634,7 +6634,7 @@ int find_best_idle_cpu(struct task_struct *p, bool prefer_idle)
 			 */
 			if (idle_cpu(i)) {
 				best_idle_cpu = i;
-				if (!prefer_big)
+				if (prefer_big)
 					goto find_idle_cpu;
 			}
 		}
