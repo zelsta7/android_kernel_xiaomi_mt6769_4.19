@@ -21,15 +21,25 @@
 #include <linux/pm_qos.h>
 #include <linux/mutex.h>
 #include <linux/mm.h>
+#include <linux/pid.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
 
 #include "mtk_perfmgr_internal.h"
 
 #define CLUSTER_MAX	10
 #define CORE_MAX	8
+#define CLIENT_MAX	16
 
 struct cpu_freq_limit {
 	int min;
 	int max;
+};
+
+struct cpu_freq_client {
+	struct pid *pid;
+	struct cpu_freq_limit limits[CLUSTER_MAX];
 };
 
 static int policy_num;
@@ -40,6 +50,7 @@ static struct cpu_freq_limit core_freq_to_set[CORE_MAX];
 static struct cpu_freq_limit policy_freq_to_set[CLUSTER_MAX];
 static struct freq_qos_request freq_min_request[CLUSTER_MAX];
 static struct freq_qos_request freq_max_request[CLUSTER_MAX];
+static struct cpu_freq_client clients[CLIENT_MAX];
 static DEFINE_MUTEX(phcc_lock);
 
 static int phcc_cmp_uint_desc(const void *a, const void *b)
@@ -115,36 +126,150 @@ static int phcc_set_policy(int p, const struct cpu_freq_limit *from,
 	return 0;
 }
 
-/* Caller holds phcc_lock; publish readback only after the whole write succeeds. */
-static int phcc_apply_limits(int first, int count,
-		const struct cpu_freq_limit *limits)
+static bool phcc_client_alive(struct pid *pid)
 {
+	bool alive;
+
+	rcu_read_lock();
+	alive = pid_task(pid, PIDTYPE_PID) != NULL;
+	rcu_read_unlock();
+	return alive;
+}
+
+static void phcc_clear_client(struct cpu_freq_client *client)
+{
+	if (client->pid)
+		put_pid(client->pid);
+	memset(client, 0, sizeof(*client));
+}
+
+static void phcc_prune_clients_locked(void)
+{
+	int i;
+
+	for (i = 0; i < CLIENT_MAX; i++) {
+		if (clients[i].pid && !phcc_client_alive(clients[i].pid))
+			phcc_clear_client(&clients[i]);
+	}
+}
+
+static int phcc_get_client_locked(bool *created)
+{
+	struct pid *pid = task_tgid(current);
+	int i, free_idx = -1;
+
+	*created = false;
+	for (i = 0; i < CLIENT_MAX; i++) {
+		if (clients[i].pid == pid)
+			return i;
+		if (!clients[i].pid)
+			free_idx = i;
+	}
+	if (free_idx < 0)
+		return -EBUSY;
+
+	clients[free_idx].pid = get_pid(pid);
+	for (i = 0; i < policy_num; i++) {
+		clients[free_idx].limits[i].min = 0;
+		clients[free_idx].limits[i].max = opp_table[i][0];
+	}
+	*created = true;
+	return free_idx;
+}
+
+/* Caller holds phcc_lock; combine every live process's independent request. */
+static void phcc_aggregate_locked(struct cpu_freq_limit *limits)
+{
+	int i, p;
+
+	for (p = 0; p < policy_num; p++) {
+		limits[p].min = 0;
+		limits[p].max = opp_table[p][0];
+	}
+	for (i = 0; i < CLIENT_MAX; i++) {
+		if (!clients[i].pid)
+			continue;
+		for (p = 0; p < policy_num; p++) {
+			if (clients[i].limits[p].min > limits[p].min)
+				limits[p].min = clients[i].limits[p].min;
+			if (clients[i].limits[p].max < limits[p].max)
+				limits[p].max = clients[i].limits[p].max;
+		}
+	}
+	/* A frequency cap from any writer takes precedence over a floor. */
+	for (p = 0; p < policy_num; p++) {
+		if (limits[p].min > limits[p].max)
+			limits[p].min = limits[p].max;
+	}
+}
+
+/* Caller holds phcc_lock; publish readback only after the whole write succeeds. */
+static int phcc_apply_aggregate_locked(const struct cpu_freq_limit *limits)
+{
+	bool changed[CLUSTER_MAX] = { false };
 	int i, p, ret, rollback;
 
-	for (i = 0; i < count; i++) {
-		p = first + i;
-		ret = phcc_set_policy(p, &policy_freq_to_set[p], &limits[i]);
+	for (p = 0; p < policy_num; p++) {
+		changed[p] = limits[p].min != policy_freq_to_set[p].min ||
+			limits[p].max != policy_freq_to_set[p].max;
+	}
+	for (p = 0; p < policy_num; p++) {
+		if (!changed[p])
+			continue;
+		ret = phcc_set_policy(p, &policy_freq_to_set[p], &limits[p]);
 		if (ret < 0) {
 			pr_err("policy %d update failed: %d\n", p, ret);
-			while (--i >= 0) {
-				p = first + i;
-				rollback = phcc_set_policy(p, &limits[i],
-						&policy_freq_to_set[p]);
+			for (i = p - 1; i >= 0; i--) {
+				if (!changed[i])
+					continue;
+				rollback = phcc_set_policy(i, &limits[i],
+						&policy_freq_to_set[i]);
 				if (rollback < 0)
 					pr_err("policy %d rollback failed: %d\n",
-						p, rollback);
+						i, rollback);
 			}
 			return ret;
 		}
 	}
-	for (i = 0; i < count; i++)
-		policy_freq_to_set[first + i] = limits[i];
+	for (p = 0; p < policy_num; p++) {
+		if (changed[p])
+			policy_freq_to_set[p] = limits[p];
+	}
 	for (i = 0; i < CORE_MAX; i++) {
 		p = cpu_mapping_policy[i];
-		if (p >= first && p < first + count)
+		if (p >= 0 && p < policy_num && changed[p])
 			core_freq_to_set[i] = policy_freq_to_set[p];
 	}
 	return 0;
+}
+
+static int phcc_commit_client_write_locked(int idx, bool created,
+		const struct cpu_freq_limit *old_limits)
+{
+	struct cpu_freq_limit aggregate[CLUSTER_MAX];
+	int ret;
+
+	phcc_aggregate_locked(aggregate);
+	ret = phcc_apply_aggregate_locked(aggregate);
+	if (ret < 0) {
+		if (created)
+			phcc_clear_client(&clients[idx]);
+		else
+			memcpy(clients[idx].limits, old_limits,
+			       sizeof(clients[idx].limits));
+	}
+	return ret;
+}
+
+/* Caller holds phcc_lock; reap dead writers even if they never released. */
+static void phcc_prune_and_apply_locked(void)
+{
+	struct cpu_freq_limit aggregate[CLUSTER_MAX];
+
+	phcc_prune_clients_locked();
+	phcc_aggregate_locked(aggregate);
+	if (phcc_apply_aggregate_locked(aggregate) < 0)
+		pr_err("pruned aggregate update failed\n");
 }
 
 static int perfmgr_perfserv_freq_proc_show(struct seq_file *m, void *v)
@@ -152,6 +277,7 @@ static int perfmgr_perfserv_freq_proc_show(struct seq_file *m, void *v)
 	int i;
 
 	mutex_lock(&phcc_lock);
+	phcc_prune_and_apply_locked();
 	for (i = 0; i < CORE_MAX; i++)
 		seq_printf(m, "%d %d ", core_freq_to_set[i].min,
 			   core_freq_to_set[i].max);
@@ -164,9 +290,11 @@ static ssize_t perfmgr_perfserv_freq_proc_write(struct file *file,
 		const char __user *ubuf, size_t cnt, loff_t *pos)
 {
 	struct cpu_freq_limit limit;
+	struct cpu_freq_limit old_limits[CLUSTER_MAX];
 	int vals[3];
-	int cpu, min, max, policy, ret;
+	int cpu, min, max, policy, ret, idx;
 	int eff_max;
+	bool created;
 
 	ret = phcc_parse_freqs(ubuf, cnt, vals, ARRAY_SIZE(vals));
 	if (ret != ARRAY_SIZE(vals))
@@ -191,7 +319,15 @@ static ssize_t perfmgr_perfserv_freq_proc_write(struct file *file,
 	limit.min = min;
 	limit.max = eff_max;
 	mutex_lock(&phcc_lock);
-	ret = phcc_apply_limits(policy, 1, &limit);
+	phcc_prune_clients_locked();
+	idx = phcc_get_client_locked(&created);
+	if (idx < 0) {
+		mutex_unlock(&phcc_lock);
+		return idx;
+	}
+	memcpy(old_limits, clients[idx].limits, sizeof(old_limits));
+	clients[idx].limits[policy] = limit;
+	ret = phcc_commit_client_write_locked(idx, created, old_limits);
 	mutex_unlock(&phcc_lock);
 	if (ret < 0)
 		return ret;
@@ -205,6 +341,7 @@ static int perfmgr_perfserv_freq_pair_proc_show(struct seq_file *m, void *v)
 	int i;
 
 	mutex_lock(&phcc_lock);
+	phcc_prune_and_apply_locked();
 	for (i = 0; i < policy_num; i++)
 		seq_printf(m, "%d %d ", policy_freq_to_set[i].min,
 			   policy_freq_to_set[i].max);
@@ -218,8 +355,10 @@ static ssize_t perfmgr_perfserv_freq_pair_proc_write(struct file *file,
 {
 	int vals[CLUSTER_MAX * 2];
 	struct cpu_freq_limit limits[CLUSTER_MAX];
-	int n, pairs, i, ret;
+	struct cpu_freq_limit old_limits[CLUSTER_MAX];
+	int n, pairs, i, ret, idx;
 	int cluster_max, min, max, eff_max;
+	bool created;
 
 	n = phcc_parse_freqs(ubuf, cnt, vals, ARRAY_SIZE(vals));
 	if (n < 2 || (n & 1))
@@ -248,7 +387,15 @@ static ssize_t perfmgr_perfserv_freq_pair_proc_write(struct file *file,
 	}
 
 	mutex_lock(&phcc_lock);
-	ret = phcc_apply_limits(0, pairs, limits);
+	phcc_prune_clients_locked();
+	idx = phcc_get_client_locked(&created);
+	if (idx < 0) {
+		mutex_unlock(&phcc_lock);
+		return idx;
+	}
+	memcpy(old_limits, clients[idx].limits, sizeof(old_limits));
+	memcpy(clients[idx].limits, limits, pairs * sizeof(limits[0]));
+	ret = phcc_commit_client_write_locked(idx, created, old_limits);
 	mutex_unlock(&phcc_lock);
 	if (ret < 0)
 		return ret;
@@ -275,6 +422,8 @@ static void __init phcc_cleanup_policies(void)
 {
 	int p;
 
+	for (p = 0; p < CLIENT_MAX; p++)
+		phcc_clear_client(&clients[p]);
 	for (p = 0; p < CLUSTER_MAX; p++) {
 		if (freq_qos_request_active(&freq_max_request[p]))
 			freq_qos_remove_request(&freq_max_request[p]);

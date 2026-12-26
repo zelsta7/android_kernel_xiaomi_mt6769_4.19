@@ -75,18 +75,25 @@ The harness checks:
   failures restore earlier request values without publishing partial readback.
 * External thermal max and min boost remain independent through own writes,
   release and external request removal.
+* Per-process request aggregation: two writers' floors take the higher minimum
+  and stricter maximum, one process's release never clears another's limits,
+  a cap wins over another writer's conflicting floor, and a dead writer's
+  request is reaped on the next read or write. Client-slot exhaustion returns
+  `-EBUSY` and a freed slot is reusable.
 * Malformed, overflow, embedded-NUL, oversized, extra/missing-token and inverted
   inputs; 50,000 deterministic random byte inputs sent to both write interfaces.
-* Four threads perform 40,000 mixed native/legacy writes with locked readbacks,
-  followed by request/policy/core-mirror consistency checks.
+* Four independent simulated processes perform 40,000 mixed native/legacy
+  writes with locked readbacks, followed by request/policy/core-mirror and PID
+  reference consistency checks.
 
 ## Scope and limitations
 
 This is a **userspace extraction harness**, not a target kernel build or runtime
 test. `harness.c` explicitly supplies host-only kernel API doubles: allocations
 and faults, topology/reference accounting, proc publication, simplified string
-and frequency-table helpers, pthread-backed mutexes, and a simplified
-plist/aggregate backend. There are no stubs in production sources. Fault
+and frequency-table helpers, pthread-backed mutexes, simulated process/PID
+identities, and a simplified plist/aggregate backend. There are no stubs in
+production sources. Fault
 injection models an update failing before mutation and a working rollback;
 native QoS entry points themselves are the extracted real implementations.
 The proc mock has distinct parent/child identities and recursive removal; it

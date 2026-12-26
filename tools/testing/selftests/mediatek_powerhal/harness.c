@@ -106,6 +106,30 @@ static int kstrtoint(const char *s, unsigned int base, int *out)
     return 0;
 }
 
+enum pid_type { PIDTYPE_PID = 0 };
+struct pid { int refs; bool alive; };
+struct task_struct { struct pid *tgid; };
+static struct task_struct default_task;
+static struct pid default_pid;
+static __thread struct task_struct *fake_current;
+#define current (fake_current ? fake_current : &default_task)
+static inline struct pid *task_tgid(struct task_struct *tsk) { return tsk->tgid; }
+static int live_pid_refs;
+static struct pid *get_pid(struct pid *pid)
+{ assert(pid); pid->refs++; live_pid_refs++; return pid; }
+static void put_pid(struct pid *pid)
+{ assert(pid && pid->refs > 0); pid->refs--; live_pid_refs--; }
+static struct task_struct *pid_task(struct pid *pid, enum pid_type type)
+{ (void)type; assert(pid); return pid->alive ? &default_task : NULL; }
+static void rcu_read_lock(void) {}
+static void rcu_read_unlock(void) {}
+
+struct sim_proc { struct pid pid; struct task_struct task; };
+static void sim_init(struct sim_proc *p)
+{ memset(p, 0, sizeof(*p)); p->pid.alive = true; p->task.tgid = &p->pid; }
+static void sim_enter(struct sim_proc *p) { fake_current = &p->task; }
+static void sim_kill(struct sim_proc *p) { p->pid.alive = false; }
+
 struct cpumask { uint64_t bits; };
 struct cpufreq_frequency_table { unsigned int frequency; };
 struct cpufreq_policy {
@@ -215,6 +239,8 @@ static void verify_ready(void)
 static void check_clean(void)
 {
     assert(!policy_num && !allocations && !proc_live);
+    assert(!live_pid_refs);
+    for (int i = 0; i < 16; i++) assert(!clients[i].pid);
     for (int p = 0; p < 10; p++) {
         assert(!opp_table[p] && !opp_count[p]);
         assert(!freq_qos_request_active(&freq_min_request[p]));
@@ -232,6 +258,12 @@ static void setup(int num, bool interleaved)
     remove_all_procs();
     phcc_cleanup_policies();
     check_clean();
+    fake_current = NULL;
+    memset(&default_pid, 0, sizeof(default_pid));
+    memset(&default_task, 0, sizeof(default_task));
+    default_task.tgid = &default_pid;
+    default_pid.alive = true;
+    live_pid_refs = 0;
     memset(policies_test, 0, sizeof(policies_test));
     memset(cpu_policies, 0, sizeof(cpu_policies));
     memset(masks_test, 0, sizeof(masks_test));
@@ -397,23 +429,112 @@ static void test_independence(void)
     consistent();
     puts("PASS independence: external min boost/max thermal requests remain independent, own release does not overwrite or latch their aggregate");
 }
-static void *writer(void *id)
+static struct sim_proc writer_procs[4];
+static void *writer(void *arg)
 {
+    uintptr_t id = (uintptr_t)arg;
+    sim_enter(&writer_procs[id]);
     for (int i = 0; i < 10000; i++) {
-        if ((uintptr_t)id & 1) assert(pair(i & 1 ? "100000 1500000 200000 2000000" : "-1 -1 -1 -1") > 0);
+        if (id & 1) assert(pair(i & 1 ? "100000 1500000 200000 2000000" : "-1 -1 -1 -1") > 0);
         else assert(core(i & 1 ? "3 400000 1700000" : "2 0 0") > 0);
         struct seq_file m = {0};
         assert(!perfmgr_perfserv_freq_pair_proc_show(&m, NULL));
         assert(m.used && m.used < sizeof(m.text));
     }
+    fake_current = NULL;
     return NULL;
+}
+static void test_clients(void)
+{
+    static struct sim_proc a, b, c, procs[17];
+
+    setup(2, true); assert(!powerhal_cpu_ctrl_init());
+    sim_init(&a); sim_init(&b); sim_init(&c);
+
+    sim_enter(&a);
+    assert(pair("1500000 1800000 -1 -1") > 0);
+    assert(a.pid.refs == 1 && live_pid_refs == 1);
+    assert(policy_freq_to_set[0].min == 1500000 && policy_freq_to_set[0].max == 1800000);
+    assert(policy_freq_to_set[1].min == 0 && policy_freq_to_set[1].max == 2300000);
+    sim_enter(&b);
+    assert(core("2 300000 1600000") > 0);
+    assert(live_pid_refs == 2);
+    assert(policy_freq_to_set[0].min == 1500000);
+    assert(policy_freq_to_set[0].max == 1600000);
+    consistent();
+    assert(core("2 0 0") > 0);
+    assert(policy_freq_to_set[0].min == 1500000 && policy_freq_to_set[0].max == 1800000);
+    assert(core("3 1100000 1500000") > 0);
+    assert(policy_freq_to_set[0].min == 1500000);
+    assert(policy_freq_to_set[1].min == 1100000 && policy_freq_to_set[1].max == 1500000);
+    consistent();
+    sim_enter(&a);
+    assert(pair("-1 -1 -1 -1") > 0);
+    assert(policy_freq_to_set[0].min == 0 && policy_freq_to_set[0].max == 1800000);
+    assert(policy_freq_to_set[1].min == 1100000 && policy_freq_to_set[1].max == 1500000);
+    assert(core("3 0 0") > 0);
+    assert(policy_freq_to_set[1].min == 1100000 && policy_freq_to_set[1].max == 1500000);
+    consistent();
+    sim_enter(&b);
+    assert(pair("-1 -1 -1 -1") > 0);
+    assert(policy_freq_to_set[1].min == 0 && policy_freq_to_set[1].max == 2300000);
+    consistent();
+
+    sim_enter(&a);
+    assert(pair("1600000 1800000 -1 -1") > 0);
+    sim_enter(&b);
+    assert(core("2 200000 500000") > 0);
+    assert(policy_freq_to_set[0].min == 500000 && policy_freq_to_set[0].max == 500000);
+    consistent();
+    assert(core("2 0 0") > 0);
+    assert(policy_freq_to_set[0].min == 1600000 && policy_freq_to_set[0].max == 1800000);
+    consistent();
+
+    sim_kill(&a);
+    assert(a.pid.refs == 1);
+    {
+        struct seq_file m = {0};
+        assert(!perfmgr_perfserv_freq_pair_proc_show(&m, NULL) && m.used);
+        assert(strstr(m.text, "0 1800000 0 2300000") == m.text);
+    }
+    assert(a.pid.refs == 0 && live_pid_refs == 1);
+    assert(policy_freq_to_set[0].min == 0 && policy_freq_to_set[0].max == 1800000);
+    consistent();
+    sim_enter(&c);
+    assert(core("2 0 700000") > 0);
+    assert(policy_freq_to_set[0].max == 700000);
+    sim_kill(&c);
+    assert(c.pid.refs == 1);
+    sim_enter(&b);
+    assert(core("2 0 0") > 0);
+    assert(c.pid.refs == 0 && live_pid_refs == 1);
+    assert(policy_freq_to_set[0].max == 1800000);
+    consistent();
+
+    setup(2, true); assert(!powerhal_cpu_ctrl_init());
+    for (int i = 0; i < 17; i++) sim_init(&procs[i]);
+    for (int i = 0; i < 16; i++) {
+        sim_enter(&procs[i]);
+        assert(core("2 100000 0") > 0);
+    }
+    sim_enter(&procs[16]);
+    assert(core("2 100000 0") == -EBUSY);
+    assert(procs[16].pid.refs == 0);
+    assert(policy_freq_to_set[0].min == 100000);
+    sim_kill(&procs[5]);
+    assert(core("2 100000 0") > 0);
+    assert(procs[5].pid.refs == 0 && procs[16].pid.refs == 1);
+    consistent();
+    puts("PASS clients: per-process min/max aggregation, independent release, cap precedence, dead-writer reap on read/write, slot exhaustion/reuse");
 }
 static void test_concurrency_and_fuzz(void)
 {
     setup(2, true); assert(!powerhal_cpu_ctrl_init());
     pthread_t threads[4];
+    for (int i = 0; i < 4; i++) sim_init(&writer_procs[i]);
     for (uintptr_t i = 0; i < 4; i++) assert(!pthread_create(&threads[i], NULL, writer, (void *)i));
     for (int i = 0; i < 4; i++) assert(!pthread_join(threads[i], NULL));
+    assert(live_pid_refs == 4);
     consistent();
     unsigned int seed = 12345;
     char input[512];
@@ -428,7 +549,7 @@ static void test_concurrency_and_fuzz(void)
 }
 int main(void)
 {
-    test_init(); test_writes(); test_rollback(); test_independence(); test_concurrency_and_fuzz();
+    test_init(); test_writes(); test_rollback(); test_independence(); test_clients(); test_concurrency_and_fuzz();
     remove_all_procs(); phcc_cleanup_policies(); check_clean();
     puts("ALL TESTS PASSED (userspace extraction, not hardware validation)");
     return 0;
