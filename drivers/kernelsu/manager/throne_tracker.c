@@ -215,9 +215,10 @@ static noinline bool search_manager(const char *path, int depth, struct list_hea
 			}
 				
 			if (ksu_get_magic(file) != data_app_magic) {
+				/* Foreign-magic dirs are staging mounts (e.g. incremental-fs
+				 * app installs), not app dirs: skip without failing the scan. */
 				pr_info("%s: skip: %s magic: 0x%lx expected: 0x%lx\n", __func__, pos->dirpath, ksu_get_magic(file), data_app_magic);
 				filp_close(file, NULL);
-				complete = false;
 				goto skip_iterate;
 			}
 
@@ -324,6 +325,7 @@ static void throne_tracker_fn(unsigned int flags)
 	}
 
 	struct list_head uid_list;
+	bool scan_complete = false;
 	INIT_LIST_HEAD(&uid_list);
 
 	int ret = read_package_uids(fp, &uid_list);
@@ -339,13 +341,15 @@ static void throne_tracker_fn(unsigned int flags)
 
 	pr_info("Searching manager " KSU_PACKAGE_NAME "...\n");
 	ksu_pending_reset();
-	if (!search_manager("/data/app", 2, &uid_list)) {
-		pr_err("Incomplete manager scan; preserving published managers and profiles\n");
-		ksu_pending_reset();
-		goto out;
-	}
+	scan_complete = search_manager("/data/app", 2, &uid_list);
+	if (!scan_complete)
+		pr_warn("Incomplete manager scan; crowning found managers, skipping allowlist prune\n");
+	/* Crown whatever was found (best-effort, like upstream); completeness
+	 * only gates allowlist pruning below, never manager recognition. */
 	ksu_commit_pending();
 	pr_info("Search manager finished, %d manager(s) crowned\n", ksu_manager_count);
+	if (!scan_complete)
+		goto out;
 
 prune:
 	// then prune the allowlist
