@@ -16,12 +16,12 @@ $(info -- MDIR: $(MDIR))
 # Base version = KernelSU official. Downstream versions are derived from it
 # with an offset, so bumping KSU_VERSION moves every manager together.
 # Change an individual *_OFFSET only if one fork needs a different bump.
-KSU_VERSION := 32748
-KSU_VERSION_TAG := v3.3.1
+KSU_VERSION := 32767
+KSU_VERSION_TAG := v3.3.2
 KSU_VERSION_FULL := $(KSU_VERSION_TAG)-$(KSU_VERSION)
 
 KSU_KSUN_OFFSET := 607
-KSU_BKSU_OFFSET := 2602
+KSU_BKSU_OFFSET := -414
 
 # KernelSU-Next
 KSU_KSUN_VERSION := $(shell echo $$(($(KSU_VERSION) + $(KSU_KSUN_OFFSET))))
