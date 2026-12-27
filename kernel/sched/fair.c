@@ -6606,7 +6606,7 @@ int find_best_idle_cpu(struct task_struct *p, bool prefer_idle)
 	int best_idle_cpu = -1;
 	struct cpumask *tsk_cpus_allow = &p->cpus_allowed;
 	int min_cap = capacity_orig_of(0);
-	int prefer_big = prefer_idle && (task_util(p) > min_cap);
+	int prefer_big = prefer_idle && (uclamp_task_util(p) > min_cap);
 	struct perf_order_domain *domain;
 	struct list_head *pos;
 
