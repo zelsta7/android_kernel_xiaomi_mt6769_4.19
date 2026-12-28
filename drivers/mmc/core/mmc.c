@@ -1978,13 +1978,12 @@ static int mmc_sleep(struct mmc_host *host)
 		goto out_release;
 
 	/*
-	 * If the host does not wait while the card signals busy, then we will
-	 * will have to wait the sleep/awake timeout.  Note, we cannot use the
-	 * SEND_STATUS command to poll the status because that command (and most
-	 * others) is invalid while the card sleeps.
+	 * SEND_STATUS is invalid while the card sleeps. Check DAT0 instead
+	 * when the controller did not wait for busy completion. The helper
+	 * waits the full timeout if the host cannot sample DAT0.
 	 */
 	if (!cmd.busy_timeout || !(host->caps & MMC_CAP_WAIT_WHILE_BUSY))
-		mmc_delay(timeout_ms);
+		err = mmc_poll_for_busy(card, timeout_ms, false, false);
 
 out_release:
 	mmc_retune_release(host);
