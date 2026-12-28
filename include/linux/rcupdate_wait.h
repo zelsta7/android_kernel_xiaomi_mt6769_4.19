@@ -17,6 +17,7 @@ struct rcu_synchronize {
 	struct completion completion;
 };
 void wakeme_after_rcu(struct rcu_head *head);
+void synchronize_rcu_for_suspend(void);
 
 void __wait_rcu_gp(bool checktiny, int n, call_rcu_func_t *crcu_array,
 		   struct rcu_synchronize *rs_array);
