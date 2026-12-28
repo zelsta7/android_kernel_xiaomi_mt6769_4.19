@@ -68,11 +68,14 @@ static struct sk_buff *esp6_gro_receive(struct list_head *head,
 
 	xo = xfrm_offload(skb);
 	if (!xo || !(xo->flags & CRYPTO_DONE)) {
-		err = secpath_set(skb);
-		if (err)
+		/* Fall back before taking a state reference for nested ESP.
+		 * The offload vector only has room for one transform.
+		 */
+		if (skb->sp && skb->sp->len >= XFRM_MAX_OFFLOAD_DEPTH)
 			goto out;
 
-		if (skb->sp->len == XFRM_MAX_DEPTH)
+		err = secpath_set(skb);
+		if (err)
 			goto out;
 
 		x = xfrm_state_lookup(dev_net(skb->dev), skb->mark,
@@ -86,6 +89,8 @@ static struct sk_buff *esp6_gro_receive(struct list_head *head,
 
 		xo = xfrm_offload(skb);
 		if (!xo) {
+			skb->sp->len--;
+			skb->sp->olen--;
 			xfrm_state_put(x);
 			goto out;
 		}
