@@ -6858,7 +6858,12 @@ int sched_cpu_deactivate(unsigned int cpu)
 	 *
 	 * Do sync before park smpboot threads to take care the rcu boost case.
 	 */
-	synchronize_rcu_mult(call_rcu, call_rcu_sched);
+#ifdef CONFIG_SUSPEND
+	if (cpuhp_tasks_frozen && pm_suspend_target_state == PM_SUSPEND_MEM)
+		synchronize_rcu_for_suspend();
+	else
+#endif
+		synchronize_rcu_mult(call_rcu, call_rcu_sched);
 
 #ifdef CONFIG_SCHED_SMT
 	/*
