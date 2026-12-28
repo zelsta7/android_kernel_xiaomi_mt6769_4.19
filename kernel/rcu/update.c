@@ -409,6 +409,22 @@ void __wait_rcu_gp(bool checktiny, int n, call_rcu_func_t *crcu_array,
 }
 EXPORT_SYMBOL_GPL(__wait_rcu_gp);
 
+/*
+ * The concurrent callback wait cannot use suspend's expedited grace
+ * periods. Keep both waits, but use the synchronous primitives when
+ * expediting is active. Avoid serial normal waits if it is disabled.
+ */
+void synchronize_rcu_for_suspend(void)
+{
+	if (!rcu_gp_is_expedited() || rcu_gp_is_normal()) {
+		synchronize_rcu_mult(call_rcu, call_rcu_sched);
+		return;
+	}
+
+	synchronize_rcu();
+	synchronize_sched();
+}
+
 #ifdef CONFIG_DEBUG_OBJECTS_RCU_HEAD
 void init_rcu_head(struct rcu_head *head)
 {
