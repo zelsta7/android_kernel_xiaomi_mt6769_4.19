@@ -8285,8 +8285,14 @@ void wlanInitFeatureOption(IN struct ADAPTER *prAdapter)
 #endif
 
 #if (CFG_SUPPORT_APF == 1)
+	/* Older CONNAC firmware has no APF. Require vendor opt-in. */
+#ifdef CFG_APF_TPUT_DETECT
+	prWifiVar->ucApfEnable = wlanCfgGetUint32(prAdapter, "ApfEnable",
+						  FEATURE_DISABLED);
+#else
 	prWifiVar->ucApfEnable = (uint32_t) wlanCfgGetUint32(
 			prAdapter, "ApfEnable", FEATURE_ENABLED);
+#endif
 #endif
 	prWifiVar->ucUdpTspecUp = (uint8_t) wlanCfgGetUint32(
 				prAdapter, "UdpTspecUp", 7);

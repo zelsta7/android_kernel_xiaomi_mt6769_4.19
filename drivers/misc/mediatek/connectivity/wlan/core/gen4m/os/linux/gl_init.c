@@ -3531,6 +3531,8 @@ struct wireless_dev *wlanNetCreate(void *pvData,
 
 	for (i = 0; i < MUTEX_NUM; i++)
 		mutex_init(&prGlueInfo->arMutex[i]);
+	mutex_init(&prGlueInfo->suspendLock);
+	prGlueInfo->suspendRequests = 0;
 
 	/* initialize semaphore for ioctl */
 	sema_init(&prGlueInfo->ioctl_sem, 1);
@@ -3650,6 +3652,37 @@ void wlanNetDestroy(struct wireless_dev *prWdev)
 
 }				/* end of wlanNetDestroy() */
 
+/* Android's screen-off request can span multiple system sleep cycles. */
+void wlanRequestSuspend(struct GLUE_INFO *glue,
+			enum wlan_suspend_request source, bool enable)
+{
+	bool suspended;
+
+	mutex_lock(&glue->suspendLock);
+	if (enable)
+		glue->suspendRequests |= source;
+	else
+		glue->suspendRequests &= ~source;
+
+	suspended = !!glue->suspendRequests;
+	if (suspended != glue->fgIsInSuspendMode) {
+		glue->fgIsInSuspendMode = suspended;
+		wlanSetSuspendMode(glue, suspended);
+		p2pSetSuspendMode(glue, suspended);
+	} else if (source == WLAN_SUSPEND_PM && enable) {
+		struct net_device *dev;
+		unsigned int i;
+
+		/* IPv6 addresses can change while the screen stays off. */
+		for (i = 0; i < KAL_AIS_NUM; i++) {
+			dev = wlanGetNetDev(glue, i);
+			if (dev)
+				kalSetNetAddressFromInterface(glue, dev, TRUE);
+		}
+	}
+	mutex_unlock(&glue->suspendLock);
+}
+
 void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 			u_int8_t fgEnable)
 {
@@ -3657,6 +3690,7 @@ void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 	uint32_t u4PacketFilter = 0;
 	uint32_t u4SetInfoLen = 0;
 	uint32_t u4Idx = 0;
+	bool filterSet = false;
 
 	if (!prGlueInfo)
 		return;
@@ -3673,21 +3707,25 @@ void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 			prGlueInfo->prAdapter->u4OsPacketFilter &
 			(~PARAM_PACKET_FILTER_P2P_MASK);
 #endif
-		if (kalIoctl(prGlueInfo,
-			wlanoidSetCurrentPacketFilter,
-			&u4PacketFilter,
-			sizeof(u4PacketFilter), FALSE, FALSE, TRUE,
-			&u4SetInfoLen) != WLAN_STATUS_SUCCESS)
-			DBGLOG(INIT, ERROR, "set packet filter failed.\n");
+		/* RX filter is adapter-wide; multicast lists are per BSS. */
+		if (!filterSet) {
+			filterSet = kalIoctl(prGlueInfo,
+				wlanoidSetCurrentPacketFilter, &u4PacketFilter,
+				sizeof(u4PacketFilter), FALSE, FALSE, TRUE,
+				&u4SetInfoLen) == WLAN_STATUS_SUCCESS;
+			if (!filterSet)
+				DBGLOG(INIT, ERROR, "set packet filter failed.\n");
+		}
 
 #if !CFG_SUPPORT_DROP_ALL_MC_PACKET
 		if (fgEnable) {
 			/* Prepare IPv6 RA packet when suspend */
 			uint8_t MC_address[ETH_ALEN] = {0x33, 0x33, 0, 0, 0, 1};
 
-			kalIoctl(prGlueInfo,
+			kalIoctlByBssIdx(prGlueInfo,
 				wlanoidSetMulticastList, MC_address, ETH_ALEN,
-				FALSE, FALSE, TRUE, &u4SetInfoLen);
+				FALSE, FALSE, TRUE, &u4SetInfoLen,
+				wlanGetBssIdx(prDev));
 		} else if (u4PacketFilter & PARAM_PACKET_FILTER_MULTICAST) {
 			/* Prepare multicast address list when resume */
 			struct netdev_hw_addr *ha;
@@ -3725,9 +3763,9 @@ void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 
 			up(&g_halt_sem);
 
-			kalIoctl(prGlueInfo, wlanoidSetMulticastList,
+			kalIoctlByBssIdx(prGlueInfo, wlanoidSetMulticastList,
 				prMCAddrList, (i * ETH_ALEN), FALSE, FALSE,
-				TRUE, &u4SetInfoLen);
+				TRUE, &u4SetInfoLen, wlanGetBssIdx(prDev));
 
 			kalMemFree(prMCAddrList, VIR_MEM_TYPE,
 				MAX_NUM_GROUP_ADDR * ETH_ALEN);

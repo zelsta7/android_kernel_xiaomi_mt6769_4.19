@@ -11469,20 +11469,7 @@ int priv_driver_set_suspend_mode(IN struct net_device *prNetDev,
 		else
 			fgEnable = FALSE;
 
-		if (prGlueInfo->fgIsInSuspendMode == fgEnable) {
-			DBGLOG(REQ, INFO,
-			       "%s: Already in suspend mode [%u], SKIP!\n",
-			       __func__, fgEnable);
-			return 0;
-		}
-
-		DBGLOG(REQ, INFO, "%s: Set suspend mode [%u]\n", __func__,
-		       fgEnable);
-
-		prGlueInfo->fgIsInSuspendMode = fgEnable;
-
-		wlanSetSuspendMode(prGlueInfo, fgEnable);
-		p2pSetSuspendMode(prGlueInfo, fgEnable);
+		wlanRequestSuspend(prGlueInfo, WLAN_SUSPEND_ANDROID, fgEnable);
 	}
 
 	return 0;
