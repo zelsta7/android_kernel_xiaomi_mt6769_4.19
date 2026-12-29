@@ -441,7 +441,113 @@ static const struct dentry_operations ksu_file_wrapper_d_ops = {
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0)
 #define ksu_anon_inode_create_getfile_compat anon_inode_getfile_secure
 #else
-#define ksu_anon_inode_create_getfile_compat(a, b, c, d, e) anon_inode_getfile(a, b, c, d)
+/*
+ * There is no anon_inode_create_getfile in 4.19, but it is not difficult
+ * to implement it. anon_inode_getfile() alone is not enough here: it
+ * hands out the kernel's shared anon inode, and ksu_install_file_wrapper()
+ * rewrites inode mode, f_op and SELinux sid in place, which would corrupt
+ * every other anon_inode_getfile() user. Always create a private inode,
+ * mirroring fs/anon_inodes.c's secure path.
+ * https://cs.android.com/android/kernel/superproject/+/common-android12-5.10:common/fs/anon_inodes.c;l=58-125;drc=0d34ce8aa78e38affbb501690bcabec4df88620e
+ */
+static struct vfsmount *anon_inode_mnt __read_mostly;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 13, 0) && !defined(KSU_COMPAT_HAS_ALLOC_ANON_INODE)
+static const struct address_space_operations *anon_inode_aops __read_mostly;
+#endif
+
+static struct inode *ksu_anon_inode_make_secure_inode(const char *name,
+		const struct inode *context_inode)
+{
+	struct inode *inode;
+	const struct qstr qname = QSTR_INIT(name, strlen(name));
+	int error;
+
+	if (unlikely(!anon_inode_mnt))
+		return ERR_PTR(-ENODEV);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0) || defined(KSU_COMPAT_HAS_ALLOC_ANON_INODE)
+	inode = alloc_anon_inode(anon_inode_mnt->mnt_sb);
+	if (IS_ERR(inode))
+		return inode;
+	inode->i_flags &= ~S_PRIVATE;
+#else
+	/* 3.13- anon_inode_mkinode() was private to fs/anon_inodes.c. */
+	inode = new_inode_pseudo(anon_inode_mnt->mnt_sb);
+	if (!inode)
+		return ERR_PTR(-ENOMEM);
+	inode->i_ino = get_next_ino();
+	inode->i_mapping->a_ops = anon_inode_aops;
+	inode->i_state = I_DIRTY;
+	inode->i_mode = S_IRUSR | S_IWUSR;
+	inode->i_uid = current_fsuid();
+	inode->i_gid = current_fsgid();
+	inode->i_atime = inode->i_mtime = inode->i_ctime = CURRENT_TIME;
+#endif
+	error = security_inode_init_security_anon(inode, &qname,
+						 context_inode);
+	if (error) {
+		iput(inode);
+		return ERR_PTR(error);
+	}
+	return inode;
+}
+
+static struct file *ksu_anon_inode_create_getfile_compat(const char *name,
+		const struct file_operations *fops, void *priv, int flags,
+		const struct inode *context_inode)
+{
+	struct inode *inode;
+	struct file *file;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0) && !defined(KSU_COMPAT_HAS_ALLOC_FILE_PSEUDO)
+	struct qstr qname = { .name = name, .len = strlen(name) };
+	struct path path;
+#endif
+
+	if (fops->owner && !try_module_get(fops->owner))
+		return ERR_PTR(-ENOENT);
+
+	inode = ksu_anon_inode_make_secure_inode(name, context_inode);
+	if (IS_ERR(inode)) {
+		file = ERR_CAST(inode);
+		goto err;
+	}
+
+	flags &= O_ACCMODE | O_NONBLOCK;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) || defined(KSU_COMPAT_HAS_ALLOC_FILE_PSEUDO)
+	file = alloc_file_pseudo(inode, anon_inode_mnt, name, flags, fops);
+	if (IS_ERR(file))
+		goto err_iput;
+#else
+	/* 4.19- did not have alloc_file_pseudo, so do it manually. */
+	path.dentry = d_alloc_pseudo(anon_inode_mnt->mnt_sb, &qname);
+	if (!path.dentry) {
+		file = ERR_PTR(-ENOMEM);
+		goto err_iput;
+	}
+	path.mnt = mntget(anon_inode_mnt);
+	d_instantiate(path.dentry, inode);
+
+	file = alloc_file(&path, OPEN_FMODE(flags), fops);
+	if (IS_ERR_OR_NULL(file)) {
+		/* The dentry owns the inode now. Before 3.9 alloc_file returned NULL. */
+		path_put(&path);
+		file = file ?: ERR_PTR(-ENFILE);
+		goto err;
+	}
+	file->f_flags = flags;
+#endif
+	file->f_mapping = inode->i_mapping;
+	file->private_data = priv;
+
+	return file;
+
+err_iput:
+	iput(inode);
+err:
+	module_put(fops->owner);
+	return file;
+}
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0) && defined(MODULE)
@@ -576,4 +682,23 @@ done:
 void __init ksu_file_wrapper_init(void)
 {
 	test_selinux_blob_size();
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
+	{
+		static const struct file_operations tmp = { .owner = THIS_MODULE };
+		struct file *dummy = anon_inode_getfile("dummy", &tmp, NULL, 0);
+
+		if (IS_ERR(dummy)) {
+			pr_err("file_wrapper: initialize anon_inode_mnt failed, can't get file: %ld\n",
+			       PTR_ERR(dummy));
+			return;
+		}
+#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 13, 0)
+		anon_inode_aops = dummy->f_mapping->a_ops;
+#endif
+		anon_inode_mnt = dummy->f_path.mnt;
+		if (unlikely(!anon_inode_mnt))
+			pr_err("file_wrapper: initialize anon_inode_mnt failed, got NULL\n");
+		fput(dummy);
+	}
+#endif
 }
