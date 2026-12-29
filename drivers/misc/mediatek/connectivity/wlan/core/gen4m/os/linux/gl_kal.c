@@ -8674,19 +8674,11 @@ static int wlan_pm_notifier_callback(struct notifier_block
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
-		if (prGlueInfo->fgIsInSuspendMode)
-			goto out;
-		prGlueInfo->fgIsInSuspendMode = TRUE;
-		wlanSetSuspendMode(prGlueInfo, TRUE);
-		p2pSetSuspendMode(prGlueInfo, TRUE);
+		wlanRequestSuspend(prGlueInfo, WLAN_SUSPEND_PM, true);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
-		if (!prGlueInfo->fgIsInSuspendMode)
-			goto out;
-		prGlueInfo->fgIsInSuspendMode = FALSE;
-		wlanSetSuspendMode(prGlueInfo, FALSE);
-		p2pSetSuspendMode(prGlueInfo, FALSE);
+		wlanRequestSuspend(prGlueInfo, WLAN_SUSPEND_PM, false);
 		break;
 	}
 
