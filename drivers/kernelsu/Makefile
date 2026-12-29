@@ -21,7 +21,7 @@ KSU_VERSION_TAG := v3.3.1
 KSU_VERSION_FULL := $(KSU_VERSION_TAG)-$(KSU_VERSION)
 
 KSU_KSUN_OFFSET := 607
-KSU_BKSU_OFFSET := 2602
+KSU_BKSU_OFFSET := 2606
 
 # KernelSU-Next
 KSU_KSUN_VERSION := $(shell echo $$(($(KSU_VERSION) + $(KSU_KSUN_OFFSET))))
@@ -98,6 +98,16 @@ endif
 ifeq ($(shell grep -q "^int iterate_dir" $(srctree)/fs/readdir.c 2>/dev/null; echo $$?),0)
 $(info -- KernelSU/compat: iterate_dir found!)
 CFLAGS_ksu.o += -DKSU_HAS_ITERATE_DIR
+endif
+
+# 3.13: alloc_anon_inode exported in include/linux/fs.h
+ifeq ($(shell grep -q "alloc_anon_inode" $(srctree)/include/linux/fs.h 2>/dev/null; echo $$?),0)
+CFLAGS_ksu.o += -DKSU_COMPAT_HAS_ALLOC_ANON_INODE
+endif
+
+# 4.19: alloc_file_pseudo declared in include/linux/file.h
+ifeq ($(shell grep -q "alloc_file_pseudo" $(srctree)/include/linux/file.h 2>/dev/null; echo $$?),0)
+CFLAGS_ksu.o += -DKSU_COMPAT_HAS_ALLOC_FILE_PSEUDO
 endif
 
 ifeq ($(shell grep -q "struct type_datum \*\*type_val_to_struct;" $(srctree)/security/selinux/ss/policydb.h; echo $$?),0)
