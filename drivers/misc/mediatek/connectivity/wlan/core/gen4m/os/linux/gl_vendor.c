@@ -2640,7 +2640,8 @@ int mtk_cfg80211_vendor_get_apf_capabilities(struct wiphy *wiphy,
 
 #if (CFG_SUPPORT_APF == 1)
 	prGlueInfo = wlanGetGlueInfo();
-	if (prGlueInfo->prAdapter->rWifiVar.ucApfEnable == 0)
+	if (!prGlueInfo || !prGlueInfo->prAdapter ||
+	    !prGlueInfo->prAdapter->rWifiVar.ucApfEnable)
 		kalMemZero(&aucCapablilities[0], sizeof(aucCapablilities));
 #endif
 
@@ -2671,7 +2672,7 @@ int mtk_cfg80211_vendor_set_packet_filter(struct wiphy *wiphy,
 	struct PARAM_OFLD_INFO rInfo;
 
 	uint8_t *prProg = NULL;
-	uint32_t u4ProgLen = 0, u4SentLen = 0, u4RemainLen = 0;
+	uint32_t u4ProgLen = 0, u4SentLen = 0, u4RemainLen = 0, u4BufLen = 0;
 	uint32_t u4SetInfoLen = 0;
 
 	uint8_t ucFragNum = 0, ucFragSeq = 0;
@@ -2689,9 +2690,16 @@ int mtk_cfg80211_vendor_set_packet_filter(struct wiphy *wiphy,
 		DBGLOG(REQ, ERROR, "Invalid glue info\n");
 		return -EFAULT;
 	}
+	if (!prGlueInfo->u4ReadyFlag)
+		return -EFAULT;
 
 	attr = (struct nlattr *)data;
 
+	if (!prGlueInfo->prAdapter ||
+	    !prGlueInfo->prAdapter->rWifiVar.ucApfEnable)
+		return -EOPNOTSUPP;
+	if (!nla_ok(attr, data_len))
+		return -EINVAL;
 	if (nla_type(attr) != APF_ATTRIBUTE_PROGRAM) {
 		DBGLOG(REQ, ERROR, "Get program fail. (%u)\n",
 			nla_type(attr));
@@ -2699,6 +2707,9 @@ int mtk_cfg80211_vendor_set_packet_filter(struct wiphy *wiphy,
 	}
 
 	u4ProgLen = nla_len(attr);
+	if (!u4ProgLen || u4ProgLen > APF_MAX_PROGRAM_LEN)
+		return -EINVAL;
+	/* Firmware convention: 0 means a single fragment. */
 	ucFragNum = u4ProgLen / PKT_OFLD_BUF_SIZE;
 	if (u4ProgLen > PKT_OFLD_BUF_SIZE && u4ProgLen % PKT_OFLD_BUF_SIZE > 0)
 		ucFragNum++;
@@ -2716,15 +2727,20 @@ int mtk_cfg80211_vendor_set_packet_filter(struct wiphy *wiphy,
 	u4RemainLen = u4ProgLen;
 	do {
 		rInfo.ucFragSeq = ucFragSeq;
-		rInfo.u4BufLen = u4RemainLen > PKT_OFLD_BUF_SIZE ?
+		u4BufLen = u4RemainLen > PKT_OFLD_BUF_SIZE ?
 					PKT_OFLD_BUF_SIZE : u4RemainLen;
-		kalMemCopy(rInfo.aucBuf, (prProg + u4SentLen),
-				rInfo.u4BufLen);
+		rInfo.u4BufLen = u4BufLen;
+		kalMemCopy(rInfo.aucBuf, (prProg + u4SentLen), u4BufLen);
 
-		u4SentLen += rInfo.u4BufLen;
+		u4SentLen += u4BufLen;
 
-		if (u4SentLen == u4ProgLen)
+		if (u4SentLen == u4ProgLen) {
+#ifdef CFG_APF_TPUT_DETECT
+			rInfo.ucOp = PKT_OFLD_OP_ENABLE_W_TPUT_DETECT;
+#else
 			rInfo.ucOp = PKT_OFLD_OP_ENABLE;
+#endif
+		}
 
 		DBGLOG(REQ, TRACE, "Set APF size(%d, %d) frag(%d, %d).\n",
 				u4ProgLen, u4SentLen,
@@ -2740,7 +2756,7 @@ int mtk_cfg80211_vendor_set_packet_filter(struct wiphy *wiphy,
 			return -EFAULT;
 		}
 		ucFragSeq++;
-		u4RemainLen -= u4SentLen;
+		u4RemainLen -= u4BufLen;
 	} while (ucFragSeq < ucFragNum);
 
 	return 0;
@@ -2757,9 +2773,10 @@ int mtk_cfg80211_vendor_read_packet_filter(struct wiphy *wiphy,
 	uint32_t u4SetInfoLen = 0;
 	struct sk_buff *skb = NULL;
 
-	uint8_t prProg[APF_MAX_PROGRAM_LEN];
-	uint32_t u4ProgLen = 0, u4RecvLen = 0, u4BufLen = 0;
-	uint8_t ucFragNum = 0, ucCurrSeq = 0;
+	struct nlattr *program;
+	uint8_t *prProg = NULL;
+	uint32_t u4ProgLen = 0, u4RecvLen = 0;
+	uint8_t ucFragNum = 0, ucFragNumRaw = 0, ucCurrSeq = 0;
 
 
 	ASSERT(wiphy);
@@ -2770,10 +2787,14 @@ int mtk_cfg80211_vendor_read_packet_filter(struct wiphy *wiphy,
 		DBGLOG(REQ, ERROR, "Invalid glue info\n");
 		return -EFAULT;
 	}
+	if (!prGlueInfo->u4ReadyFlag)
+		return -EFAULT;
 
 	kalMemZero(&rInfo, sizeof(struct PARAM_OFLD_INFO));
 
-	/* Init OFLD description */
+	if (!prGlueInfo->prAdapter ||
+	    !prGlueInfo->prAdapter->rWifiVar.ucApfEnable)
+		return -EOPNOTSUPP;
 	rInfo.ucType = PKT_OFLD_TYPE_APF;
 	rInfo.ucOp = PKT_OFLD_OP_QUERY;
 	rInfo.u4BufLen = PKT_OFLD_BUF_SIZE;
@@ -2789,44 +2810,48 @@ int mtk_cfg80211_vendor_read_packet_filter(struct wiphy *wiphy,
 			goto query_apf_failure;
 		}
 
+		if (rInfo.ucFragSeq != ucCurrSeq || !rInfo.u4BufLen ||
+		    rInfo.u4BufLen > PKT_OFLD_BUF_SIZE)
+			goto query_apf_failure;
+
 		if (ucCurrSeq == 0) {
-			ucFragNum = rInfo.ucFragNum;
+			ucFragNumRaw = rInfo.ucFragNum;
 			u4ProgLen = rInfo.u4TotalLen;
-			if (u4ProgLen == 0) {
-				DBGLOG(REQ, ERROR,
-					"Failed to query APF from firmware.\n");
-				return -EFAULT;
-			}
+			if (!u4ProgLen || u4ProgLen > APF_MAX_PROGRAM_LEN)
+				goto query_apf_failure;
+			/*
+			 * Firmware reports either the fragment count or the
+			 * highest fragment sequence (0 for one fragment).
+			 * Derive the count from the total length instead of
+			 * trusting either convention blindly.
+			 */
+			ucFragNum = DIV_ROUND_UP(u4ProgLen,
+						 PKT_OFLD_BUF_SIZE);
+			if (ucFragNumRaw != ucFragNum &&
+			    ucFragNumRaw + 1 != ucFragNum)
+				goto query_apf_failure;
 			skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy,
-				u4ProgLen);
+				nla_total_size(u4ProgLen));
 			if (!skb) {
 				DBGLOG(REQ, ERROR, "Allocate skb failed\n");
 				return -ENOMEM;
 			}
-		} else if (rInfo.ucFragSeq <= ucCurrSeq) {
-			DBGLOG(REQ, ERROR, "Wrong frag seq (%d, %d)\n",
-				ucCurrSeq, rInfo.ucFragSeq);
-			goto query_apf_failure;
-		} else if (u4RecvLen + rInfo.u4BufLen > u4ProgLen) {
-			DBGLOG(REQ, ERROR,
-				"Buffer overflow, got wrong size %d\n",
-				(u4RecvLen + rInfo.u4BufLen));
-			goto query_apf_failure;
+			program = nla_reserve(skb, APF_ATTRIBUTE_PROGRAM,
+					      u4ProgLen);
+			if (!program)
+				goto query_apf_failure;
+			prProg = nla_data(program);
 		}
-		ucCurrSeq = rInfo.ucFragSeq;
-		u4BufLen = rInfo.u4BufLen;
-		kalMemCopy((prProg + u4RecvLen), &rInfo.aucBuf[0],
-					rInfo.u4BufLen);
+		if (rInfo.u4TotalLen != u4ProgLen ||
+		    rInfo.ucFragNum != ucFragNumRaw ||
+		    rInfo.u4BufLen > u4ProgLen - u4RecvLen)
+			goto query_apf_failure;
+		kalMemCopy(prProg + u4RecvLen, rInfo.aucBuf, rInfo.u4BufLen);
+		u4RecvLen += rInfo.u4BufLen;
+		rInfo.ucFragSeq = ++ucCurrSeq;
+	} while (ucCurrSeq < ucFragNum);
 
-		u4RecvLen = u4BufLen;
-		DBGLOG(REQ, TRACE, "Get APF size(%d, %d) frag(%d, %d).\n",
-					u4ProgLen, u4RecvLen,
-					ucFragNum, ucCurrSeq);
-		rInfo.ucFragSeq++;
-	} while (rInfo.ucFragSeq < ucFragNum);
-
-	if (unlikely(nla_put(skb, APF_ATTRIBUTE_PROGRAM,
-				u4ProgLen, prProg) < 0))
+	if (u4RecvLen != u4ProgLen)
 		goto query_apf_failure;
 
 	return cfg80211_vendor_cmd_reply(skb);

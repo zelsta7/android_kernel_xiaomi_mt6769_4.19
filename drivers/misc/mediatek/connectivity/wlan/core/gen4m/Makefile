@@ -99,6 +99,11 @@ endif
 ifneq ($(filter CONNAC,$(MTK_COMBO_CHIP)),)
 ccflags-y:=$(filter-out -UCONNAC,$(ccflags-y))
 ccflags-y += -DCONNAC
+ifeq ($(WLAN_CHIP_ID),6768)
+ccflags-y += -DCFG_APF_TPUT_DETECT=1
+CONFIG_MTK_WIFI_PKT_OFLD_SUPPORT=y
+CONFIG_MTK_WIFI_APF_SUPPORT=y
+endif
 endif
 
 ifneq ($(filter SOC2_1X1,$(MTK_COMBO_CHIP)),)
