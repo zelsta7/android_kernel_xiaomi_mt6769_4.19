@@ -802,6 +802,8 @@ struct GLUE_INFO {
 #endif
 
 	u_int8_t fgIsInSuspendMode;
+	struct mutex suspendLock;
+	uint8_t suspendRequests;
 
 #if CFG_SUPPORT_PASSPOINT
 	u_int8_t fgIsDad;
@@ -1423,6 +1425,14 @@ uint32_t wlanGetDriverDbgLevel(IN uint32_t u4DbgIdx,
 
 void wlanSetSuspendMode(struct GLUE_INFO *prGlueInfo,
 			u_int8_t fgEnable);
+
+enum wlan_suspend_request {
+	WLAN_SUSPEND_ANDROID = BIT(0),
+	WLAN_SUSPEND_PM = BIT(1),
+};
+
+void wlanRequestSuspend(struct GLUE_INFO *glue,
+			enum wlan_suspend_request source, bool enable);
 
 void wlanGetConfig(struct ADAPTER *prAdapter);
 
